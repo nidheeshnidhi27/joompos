@@ -1,7 +1,61 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 
-/// Displays an item's local image file if present, falling back cleanly
+/// Returns true if [imagePath] is a remote HTTP/HTTPS URL.
+bool isRemoteImageUrl(String? imagePath) {
+  if (imagePath == null) return false;
+  final trimmed = imagePath.trim().toLowerCase();
+  return trimmed.startsWith('http://') || trimmed.startsWith('https://');
+}
+
+/// Checks whether a stored [imagePath] points to a remote URL or existing local file.
+bool hasValidItemImage(String? imagePath) {
+  if (imagePath == null || imagePath.trim().isEmpty) return false;
+  if (isRemoteImageUrl(imagePath)) return true;
+  return File(imagePath).existsSync();
+}
+
+/// Renders an item image from either a remote URL (`image_url`) or local file path.
+class ItemImageView extends StatelessWidget {
+  final String imagePath;
+  final double? width;
+  final double? height;
+  final BoxFit fit;
+  final Widget Function(BuildContext context)? errorBuilder;
+
+  const ItemImageView({
+    super.key,
+    required this.imagePath,
+    this.width,
+    this.height,
+    this.fit = BoxFit.cover,
+    this.errorBuilder,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (isRemoteImageUrl(imagePath)) {
+      return Image.network(
+        imagePath.trim(),
+        width: width,
+        height: height,
+        fit: fit,
+        errorBuilder: (ctx, _, _) =>
+            errorBuilder?.call(ctx) ?? const SizedBox.shrink(),
+      );
+    }
+    return Image.file(
+      File(imagePath),
+      width: width,
+      height: height,
+      fit: fit,
+      errorBuilder: (ctx, _, _) =>
+          errorBuilder?.call(ctx) ?? const SizedBox.shrink(),
+    );
+  }
+}
+
+/// Displays an item's remote or local image if present, falling back cleanly
 /// to a colored initial badge.
 class ItemImageThumbnail extends StatelessWidget {
   final String? imagePath;
@@ -21,22 +75,17 @@ class ItemImageThumbnail extends StatelessWidget {
     this.fontSize = 20,
   });
 
-  bool get _hasValidFile {
-    if (imagePath == null || imagePath!.trim().isEmpty) return false;
-    return File(imagePath!).existsSync();
-  }
-
   @override
   Widget build(BuildContext context) {
-    if (_hasValidFile) {
+    if (hasValidItemImage(imagePath)) {
       return ClipRRect(
         borderRadius: BorderRadius.circular(borderRadius),
-        child: Image.file(
-          File(imagePath!),
+        child: ItemImageView(
+          imagePath: imagePath!,
           width: size,
           height: size,
           fit: BoxFit.cover,
-          errorBuilder: (_, _, _) => _fallback(),
+          errorBuilder: (_) => _fallback(),
         ),
       );
     }
@@ -62,10 +111,4 @@ class ItemImageThumbnail extends StatelessWidget {
       ),
     );
   }
-}
-
-/// Checks whether a stored [imagePath] points to an existing local image file.
-bool hasValidItemImage(String? imagePath) {
-  if (imagePath == null || imagePath.trim().isEmpty) return false;
-  return File(imagePath).existsSync();
 }

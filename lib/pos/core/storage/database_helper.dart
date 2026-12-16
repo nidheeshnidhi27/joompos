@@ -5,7 +5,7 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 class DatabaseHelper {
   static const String _dbName = 'simple_pos.db';
-  static const int _dbVersion = 1;
+  static const int _dbVersion = 4;
 
   static DatabaseHelper? _instance;
   Database? _db;
@@ -46,8 +46,58 @@ class DatabaseHelper {
         await db.execute('PRAGMA foreign_keys = ON');
       },
       onCreate: _onCreate,
+      onUpgrade: _onUpgrade,
     );
     return _db!;
+  }
+
+  Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
+    if (oldVersion < 2) {
+      try {
+        await db.execute(
+          'ALTER TABLE items ADD COLUMN selling_price_includes_tax INTEGER NOT NULL DEFAULT 0',
+        );
+      } catch (_) {}
+      try {
+        await db.execute(
+          'ALTER TABLE items ADD COLUMN cost_price_includes_tax INTEGER NOT NULL DEFAULT 0',
+        );
+      } catch (_) {}
+    }
+    if (oldVersion < 3) {
+      try {
+        await db.execute(
+          "ALTER TABLE businesses ADD COLUMN timezone TEXT NOT NULL DEFAULT 'Europe/London'",
+        );
+      } catch (_) {}
+      try {
+        await db.execute(
+          "ALTER TABLE businesses ADD COLUMN vat_number TEXT NOT NULL DEFAULT ''",
+        );
+      } catch (_) {}
+    }
+    if (oldVersion < 4) {
+      try {
+        await db.execute(
+          'ALTER TABLE businesses ADD COLUMN tips_enabled INTEGER NOT NULL DEFAULT 0',
+        );
+      } catch (_) {}
+      try {
+        await db.execute(
+          'ALTER TABLE businesses ADD COLUMN default_discount_type TEXT',
+        );
+      } catch (_) {}
+      try {
+        await db.execute(
+          'ALTER TABLE businesses ADD COLUMN default_discount_value REAL NOT NULL DEFAULT 0.0',
+        );
+      } catch (_) {}
+      try {
+        await db.execute(
+          'ALTER TABLE orders ADD COLUMN tip_amount REAL NOT NULL DEFAULT 0.0',
+        );
+      } catch (_) {}
+    }
   }
 
   Future<void> _onCreate(Database db, int version) async {
@@ -60,7 +110,12 @@ class DatabaseHelper {
         country TEXT NOT NULL DEFAULT 'United Kingdom',
         currency_code TEXT NOT NULL DEFAULT 'GBP',
         currency_symbol TEXT NOT NULL DEFAULT '£',
+        timezone TEXT NOT NULL DEFAULT 'Europe/London',
+        vat_number TEXT NOT NULL DEFAULT '',
         default_tax_rate REAL NOT NULL DEFAULT 0.0,
+        tips_enabled INTEGER NOT NULL DEFAULT 0,
+        default_discount_type TEXT,
+        default_discount_value REAL NOT NULL DEFAULT 0.0,
         kot_enabled INTEGER NOT NULL DEFAULT 0,
         kot_before_payment INTEGER NOT NULL DEFAULT 0,
         cash_enabled INTEGER NOT NULL DEFAULT 1,
@@ -125,6 +180,8 @@ class DatabaseHelper {
         selling_price REAL NOT NULL,
         cost_price REAL,
         tax_rate REAL NOT NULL DEFAULT 0.0,
+        selling_price_includes_tax INTEGER NOT NULL DEFAULT 0,
+        cost_price_includes_tax INTEGER NOT NULL DEFAULT 0,
         stock_quantity INTEGER,
         image_path TEXT,
         color_value INTEGER NOT NULL DEFAULT 4279905119,
@@ -154,6 +211,7 @@ class DatabaseHelper {
         subtotal REAL NOT NULL,
         discount_total REAL NOT NULL DEFAULT 0.0,
         tax_total REAL NOT NULL DEFAULT 0.0,
+        tip_amount REAL NOT NULL DEFAULT 0.0,
         grand_total REAL NOT NULL,
         payment_method TEXT NOT NULL,
         payment_status TEXT NOT NULL,

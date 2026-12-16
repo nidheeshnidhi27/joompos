@@ -41,26 +41,34 @@ class DashboardScreen extends ConsumerWidget {
       return const SizedBox.shrink();
     }
 
-    final reportAsync = ref.watch(todayReportProvider);
+    final dashboardAsync = ref.watch(dashboardDataProvider);
     final pendingSyncAsync = ref.watch(pendingSyncCountProvider);
     final exitToJoopay = ref.watch(posExitToJoopayProvider);
     final sym = business.currencySymbol;
 
+    final canPopToSale = Navigator.of(context).canPop();
+
     return Scaffold(
       appBar: AppBar(
-        leading: exitToJoopay != null
+        leading: canPopToSale
             ? IconButton(
-                tooltip: 'Back to JOOPAY',
+                tooltip: 'Back to Sale',
                 icon: const Icon(Icons.arrow_back_rounded),
-                onPressed: exitToJoopay,
+                onPressed: () => Navigator.of(context).pop(),
               )
-            : null,
+            : (exitToJoopay != null
+                ? IconButton(
+                    tooltip: 'Back to JOOPAY',
+                    icon: const Icon(Icons.arrow_back_rounded),
+                    onPressed: exitToJoopay,
+                  )
+                : null),
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(business.name),
             Text(
-              '${user.name} (${user.role.label}) • ${business.businessType.label}',
+              'ID #${business.id ?? '-'} • ${user.name} (${user.role.label})',
               style: const TextStyle(fontSize: 11, color: Colors.white70),
             ),
           ],
@@ -112,6 +120,11 @@ class DashboardScreen extends ConsumerWidget {
             error: (_, _) => const SizedBox.shrink(),
           ),
           IconButton(
+            tooltip: 'Refresh Dashboard',
+            icon: const Icon(Icons.refresh_rounded),
+            onPressed: () => triggerDataRefresh(ref),
+          ),
+          IconButton(
             tooltip: 'Switch Staff (PIN)',
             icon: const Icon(Icons.switch_account_rounded),
             onPressed: () => _showQuickPinSwitch(context, ref),
@@ -119,7 +132,12 @@ class DashboardScreen extends ConsumerWidget {
           IconButton(
             tooltip: 'Lock / Logout',
             icon: const Icon(Icons.logout_rounded),
-            onPressed: () => ref.read(authProvider.notifier).logout(),
+            onPressed: () async {
+              await ref.read(authProvider.notifier).logout();
+              if (context.mounted) {
+                Navigator.of(context).popUntil((route) => route.isFirst);
+              }
+            },
           ),
         ],
       ),
@@ -142,10 +160,18 @@ class DashboardScreen extends ConsumerWidget {
                         borderRadius: BorderRadius.circular(16),
                         clipBehavior: Clip.antiAlias,
                         child: InkWell(
-                          onTap: () => Navigator.push(
-                            context,
-                            MaterialPageRoute(builder: (_) => const PosScreen()),
-                          ),
+                          onTap: () {
+                            if (canPopToSale) {
+                              Navigator.of(context).pop();
+                            } else {
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(
+                                  builder: (_) => const PosScreen(),
+                                ),
+                              );
+                            }
+                          },
                           child: Ink(
                             padding: const EdgeInsets.all(20),
                             decoration: const BoxDecoration(
@@ -264,50 +290,254 @@ class DashboardScreen extends ConsumerWidget {
                         const SizedBox(height: 16),
                       ],
 
-                      // Today's KPI Summary Strip
-                      reportAsync.when(
-                        data: (summary) {
-                          final net = summary?.netSales ?? 0;
+                      // Today's KPI Summary Strip (from GET /api/v1/dashboard?business_id=<id>)
+                      dashboardAsync.when(
+                        data: (dash) {
+                          final summary = dash?.summary;
+                          final dashSym = (dash?.currencySymbol != null &&
+                                  dash!.currencySymbol!.isNotEmpty)
+                              ? dash.currencySymbol!
+                              : sym;
+                          final totalSales =
+                              dash?.totalSales ?? summary?.netSales ?? 0;
+                          final netSales = summary?.netSales ?? 0;
+                          final avgOrder = dash?.averageOrderValue ?? 0;
                           final orders = summary?.completedOrders ?? 0;
                           final cash = summary?.cashTotal ?? 0;
                           final card = summary?.cardTotal ?? 0;
-                          return GridView.count(
-                            shrinkWrap: true,
-                            physics: const NeverScrollableScrollPhysics(),
-                            crossAxisCount: isWide ? 4 : 2,
-                            mainAxisSpacing: 10,
-                            crossAxisSpacing: 10,
-                            childAspectRatio: isWide ? 2.2 : 1.9,
+                          final tips = dash?.tipsTotal ?? 0;
+                          final tax = summary?.taxCollected ?? 0;
+                          final discounts = summary?.totalDiscounts ?? 0;
+                          final refunded = summary?.refundedOrders ?? 0;
+                          final lowStock = dash?.lowStockCount ?? 0;
+                          final recent = dash?.recentOrders ?? const [];
+
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              _kpiCard(
-                                'Today Sales',
-                                Formatters.currency(net, symbol: sym),
-                                Icons.payments_outlined,
-                                AppTheme.primaryBlue,
+                              GridView.count(
+                                shrinkWrap: true,
+                                physics: const NeverScrollableScrollPhysics(),
+                                crossAxisCount: isWide ? 4 : 2,
+                                mainAxisSpacing: 10,
+                                crossAxisSpacing: 10,
+                                childAspectRatio: isWide ? 2.2 : 1.9,
+                                children: [
+                                  _kpiCard(
+                                    'Today Sales',
+                                    Formatters.currency(
+                                      totalSales,
+                                      symbol: dashSym,
+                                    ),
+                                    Icons.payments_outlined,
+                                    AppTheme.primaryBlue,
+                                  ),
+                                  _kpiCard(
+                                    'Daily Transactions',
+                                    '$orders',
+                                    Icons.receipt_long_rounded,
+                                    AppTheme.accentTeal,
+                                  ),
+                                  _kpiCard(
+                                    'Cash Received',
+                                    Formatters.currency(cash, symbol: dashSym),
+                                    Icons.money_rounded,
+                                    const Color(0xFF16A085),
+                                  ),
+                                  _kpiCard(
+                                    'Card (JOOPAY)',
+                                    Formatters.currency(card, symbol: dashSym),
+                                    Icons.credit_card_rounded,
+                                    const Color(0xFF8E44AD),
+                                  ),
+                                ],
                               ),
-                              _kpiCard(
-                                'Transactions',
-                                '$orders',
-                                Icons.receipt_long_rounded,
-                                AppTheme.accentTeal,
-                              ),
-                              _kpiCard(
-                                'Cash Received',
-                                Formatters.currency(cash, symbol: sym),
-                                Icons.money_rounded,
-                                const Color(0xFF16A085),
-                              ),
-                              _kpiCard(
-                                'Card (JOOPAY)',
-                                Formatters.currency(card, symbol: sym),
-                                Icons.credit_card_rounded,
-                                const Color(0xFF8E44AD),
-                              ),
+                              if (netSales > 0 ||
+                                  avgOrder > 0 ||
+                                  tips > 0 ||
+                                  tax > 0 ||
+                                  discounts > 0 ||
+                                  refunded > 0 ||
+                                  lowStock > 0) ...[
+                                const SizedBox(height: 10),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  children: [
+                                    if (netSales > 0 &&
+                                        (netSales - totalSales).abs() > 0.005)
+                                      Chip(
+                                        visualDensity: VisualDensity.compact,
+                                        label: Text(
+                                          'Net: ${Formatters.currency(netSales, symbol: dashSym)}',
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
+                                      ),
+                                    if (avgOrder > 0)
+                                      Chip(
+                                        visualDensity: VisualDensity.compact,
+                                        label: Text(
+                                          'Avg Order: ${Formatters.currency(avgOrder, symbol: dashSym)}',
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
+                                      ),
+                                    if (tips > 0)
+                                      Chip(
+                                        visualDensity: VisualDensity.compact,
+                                        avatar: const Icon(
+                                          Icons.volunteer_activism_outlined,
+                                          size: 16,
+                                          color: AppTheme.accentTeal,
+                                        ),
+                                        label: Text(
+                                          'Tips: ${Formatters.currency(tips, symbol: dashSym)}',
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
+                                      ),
+                                    if (tax > 0)
+                                      Chip(
+                                        visualDensity: VisualDensity.compact,
+                                        label: Text(
+                                          'Tax: ${Formatters.currency(tax, symbol: dashSym)}',
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
+                                      ),
+                                    if (discounts > 0)
+                                      Chip(
+                                        visualDensity: VisualDensity.compact,
+                                        label: Text(
+                                          'Discounts: ${Formatters.currency(discounts, symbol: dashSym)}',
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
+                                      ),
+                                    if (refunded > 0)
+                                      Chip(
+                                        visualDensity: VisualDensity.compact,
+                                        label: Text(
+                                          'Refunds: $refunded',
+                                          style: const TextStyle(
+                                            fontSize: 12,
+                                            color: AppTheme.dangerRed,
+                                          ),
+                                        ),
+                                      ),
+                                    if (lowStock > 0)
+                                      Chip(
+                                        visualDensity: VisualDensity.compact,
+                                        avatar: const Icon(
+                                          Icons.warning_amber_rounded,
+                                          size: 16,
+                                          color: AppTheme.accentAmber,
+                                        ),
+                                        label: Text(
+                                          'Low Stock: $lowStock',
+                                          style: const TextStyle(fontSize: 12),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ],
+                              if (recent.isNotEmpty) ...[
+                                const SizedBox(height: 14),
+                                Card(
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(14),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      children: [
+                                        Row(
+                                          mainAxisAlignment:
+                                              MainAxisAlignment.spaceBetween,
+                                          children: [
+                                            const Text(
+                                              'Recent Daily Transactions',
+                                              style: TextStyle(
+                                                fontSize: 14,
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                            ),
+                                            TextButton(
+                                              onPressed: () => Navigator.push(
+                                                context,
+                                                MaterialPageRoute(
+                                                  builder: (_) =>
+                                                      const SalesHistoryScreen(),
+                                                ),
+                                              ),
+                                              child: const Text('View All'),
+                                            ),
+                                          ],
+                                        ),
+                                        const Divider(height: 8),
+                                        ...recent.take(5).map(
+                                              (o) => ListTile(
+                                                dense: true,
+                                                contentPadding: EdgeInsets.zero,
+                                                title: Text(
+                                                  '${o.receiptNumber} • ${o.paymentMethod.label}',
+                                                  style: const TextStyle(
+                                                    fontWeight: FontWeight.w600,
+                                                    fontSize: 13,
+                                                  ),
+                                                ),
+                                                subtitle: Text(
+                                                  '${Formatters.dateTime(o.createdAt)} • ${o.cashierName}',
+                                                  style: const TextStyle(
+                                                    fontSize: 11.5,
+                                                  ),
+                                                ),
+                                                trailing: Text(
+                                                  Formatters.currency(
+                                                    o.grandTotal,
+                                                    symbol: sym,
+                                                  ),
+                                                  style: const TextStyle(
+                                                    fontWeight: FontWeight.w800,
+                                                    fontSize: 13.5,
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ],
                           );
                         },
-                        loading: () => const LinearProgressIndicator(),
-                        error: (err, _) => Text('Error loading summary: $err'),
+                        loading: () => const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 12),
+                          child: LinearProgressIndicator(),
+                        ),
+                        error: (err, _) => Card(
+                          child: Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: Row(
+                              children: [
+                                const Icon(
+                                  Icons.error_outline_rounded,
+                                  color: AppTheme.dangerRed,
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    'Could not load dashboard: $err',
+                                    style: const TextStyle(
+                                      color: AppTheme.dangerRed,
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                ),
+                                TextButton(
+                                  onPressed: () => triggerDataRefresh(ref),
+                                  child: const Text('Retry'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
                       ),
                       const SizedBox(height: 20),
 
@@ -335,10 +565,18 @@ class DashboardScreen extends ConsumerWidget {
                             subtitle: 'POS terminal & cart',
                             icon: Icons.shopping_cart_checkout_rounded,
                             color: AppTheme.primaryBlue,
-                            onTap: () => Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (_) => const PosScreen()),
-                            ),
+                            onTap: () {
+                              if (canPopToSale) {
+                                Navigator.of(context).pop();
+                              } else {
+                                Navigator.push(
+                                  context,
+                                  MaterialPageRoute(
+                                    builder: (_) => const PosScreen(),
+                                  ),
+                                );
+                              }
+                            },
                           ),
                           _moduleTile(
                             context,
@@ -564,7 +802,12 @@ class _QuickPinSwitchDialogState extends ConsumerState<_QuickPinSwitchDialog> {
             if (ok) {
               Navigator.pop(context, true);
             } else {
-              setState(() => _error = 'Invalid PIN for this business.');
+              final err = ref.read(authProvider).lastError;
+              setState(
+                () => _error = (err != null && err.isNotEmpty)
+                    ? err
+                    : 'Invalid PIN for this business.',
+              );
             }
           },
           child: const Text('Switch'),

@@ -17,6 +17,7 @@ import '../login_screen.dart';
 import '../main.dart';
 import '../pos/simple_pos_module_screen.dart';
 import '../services/joopay_auth_service.dart';
+import '../services/pax_app_to_app_service.dart';
 import '../utils/app_tone.dart';
 import 'pay_by_link_screen.dart';
 import 'report_screen.dart';
@@ -1649,7 +1650,14 @@ class _PayScreenState extends State<PayScreen> {
       }
 
       if (!mounted || !_isSubmitting || _isCancelling) return;
-      await _pollPaymentStatus(paymentSessionId, terminalId);
+      final launchedLocalPax = await PaxAppToAppService.launchPaymentApp();
+      try {
+        await _pollPaymentStatus(paymentSessionId, terminalId);
+      } finally {
+        if (launchedLocalPax) {
+          await PaxAppToAppService.bringAppToForeground();
+        }
+      }
     } on TimeoutException catch (_) {
       if (!mounted) return;
       if (!_isSubmitting || _isCancelling) return;

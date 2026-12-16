@@ -468,6 +468,7 @@ class MyApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      title: 'JOOMPOS',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.buildDarkTheme(),
       darkTheme: AppTheme.buildDarkTheme(),

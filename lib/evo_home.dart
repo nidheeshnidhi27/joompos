@@ -134,12 +134,12 @@ class _MenuOverlay extends StatelessWidget {
       }),
       _MenuItem('Report', Icons.bar_chart, () {
         onClose();
-        _showInfo(context, 'Report not yet implemented');
+        _showInfo(context, 'Report not yet implemented'); 
       }),
       _MenuItem('Close Application', Icons.close, () async {
         onClose();
         await Future.delayed(const Duration(milliseconds: 100));
-        SystemNavigator.pop();
+        SystemNavigator.pop(); 
       }),
     ];
 
@@ -360,7 +360,7 @@ class _LogosTickerState extends State<_LogosTicker>
   @override
   void dispose() {
     _anim.removeListener(_tick);
-    _anim.dispose();
+    _anim.dispose(); 
     _scroll.dispose();
     super.dispose();
   }

@@ -1,8 +1,10 @@
 package com.joopay
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.util.Log
 import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -11,7 +13,11 @@ import java.io.File
 
 class MainActivity : FlutterActivity() {
     companion object {
+        private const val TAG = "JOOMPOS_Main"
         private const val PRINTER_CHANNEL = "com.simplepos/pax_printer"
+        private const val PAX_APP_TO_APP_CHANNEL = "com.joopay/pax_app_to_app"
+        private const val STS_PAX_PROD_PACKAGE = "com.stspayments.pax.v2"
+        private const val STS_PAX_TEST_PACKAGE = "com.stspayments.pax.v2.test"
     }
 
     private var sunmiPrinterHelper: SunmiPrinterHelper? = null
@@ -80,6 +86,78 @@ class MainActivity : FlutterActivity() {
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
+            PAX_APP_TO_APP_CHANNEL,
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "launchPaxPaymentApp" -> {
+                    val requestedPkg = call.argument<String>("packageName")?.trim().orEmpty()
+                    val candidates = buildList {
+                        if (requestedPkg.isNotEmpty()) add(requestedPkg)
+                        if (!contains(STS_PAX_PROD_PACKAGE)) add(STS_PAX_PROD_PACKAGE)
+                        if (!contains(STS_PAX_TEST_PACKAGE)) add(STS_PAX_TEST_PACKAGE)
+                    }
+                    val launchedPkg = launchFirstInstalledPackage(candidates)
+                    if (launchedPkg != null) {
+                        result.success(
+                            mapOf(
+                                "launched" to true,
+                                "packageName" to launchedPkg,
+                            ),
+                        )
+                    } else {
+                        result.success(
+                            mapOf(
+                                "launched" to false,
+                                "reason" to "not_installed",
+                            ),
+                        )
+                    }
+                }
+                "bringAppToForeground" -> {
+                    try {
+                        val resumeIntent = Intent(this, MainActivity::class.java).apply {
+                            action = Intent.ACTION_MAIN
+                            addCategory(Intent.CATEGORY_LAUNCHER)
+                            addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                            )
+                        }
+                        startActivity(resumeIntent)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "bringAppToForeground failed: ${e.message}")
+                        result.success(false)
+                    }
+                }
+                "isPaxPaymentAppInstalled" -> {
+                    val requestedPkg = call.argument<String>("packageName")?.trim().orEmpty()
+                    val candidates = buildList {
+                        if (requestedPkg.isNotEmpty()) add(requestedPkg)
+                        if (!contains(STS_PAX_PROD_PACKAGE)) add(STS_PAX_PROD_PACKAGE)
+                        if (!contains(STS_PAX_TEST_PACKAGE)) add(STS_PAX_TEST_PACKAGE)
+                    }
+                    val found = candidates.firstOrNull { isPackageInstalled(it) }
+                    result.success(
+                        mapOf(
+                            "installed" to (found != null),
+                            "packageName" to found,
+                        ),
+                    )
+                }
+                "openPaxMarketplaceDetail" -> {
+                    val targetPkg = call.argument<String>("packageName")?.trim()
+                        ?.takeIf { it.isNotEmpty() } ?: STS_PAX_PROD_PACKAGE
+                    val opened = openPaxMarketplaceDetail(targetPkg)
+                    result.success(opened)
+                }
+                else -> result.notImplemented()
+            }
+        }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
             "joopay/email",
         ).setMethodCallHandler { call, result ->
             if (call.method != "composeEmailWithAttachment") {
@@ -140,6 +218,70 @@ class MainActivity : FlutterActivity() {
             } catch (error: Exception) {
                 result.error("compose_failed", error.message, null)
             }
+        }
+    }
+
+    private fun isPackageInstalled(packageName: String): Boolean {
+        return try {
+            packageManager.getPackageInfo(packageName, 0)
+            true
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun launchFirstInstalledPackage(candidates: List<String>): String? {
+        for (pkg in candidates) {
+            try {
+                var launchIntent = packageManager.getLaunchIntentForPackage(pkg)
+                if (launchIntent == null && isPackageInstalled(pkg)) {
+                    // Fallback: resolve any launchable MAIN activity inside the package
+                    val query = Intent(Intent.ACTION_MAIN).setPackage(pkg)
+                    val matches = packageManager.queryIntentActivities(query, 0)
+                    val firstActivity = matches.firstOrNull()?.activityInfo
+                    if (firstActivity != null) {
+                        launchIntent = Intent(Intent.ACTION_MAIN).apply {
+                            setClassName(firstActivity.packageName, firstActivity.name)
+                        }
+                    }
+                }
+                if (launchIntent != null) {
+                    launchIntent.addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
+                    )
+                    startActivity(launchIntent)
+                    Log.i(TAG, "Launched PAX payment app via App-to-App Intent: $pkg")
+                    return pkg
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed launching PAX package $pkg: ${e.message}")
+            }
+        }
+        return null
+    }
+
+    private fun openPaxMarketplaceDetail(packageName: String): Boolean {
+        return try {
+            val uri = Uri.parse("market://detail?id=$packageName")
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                setClassName(
+                    "com.pax.market.android.app",
+                    "com.pax.market.android.app.presentation.search.view.activity.SearchAppDetailActivity",
+                )
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (e: ActivityNotFoundException) {
+            Log.w(TAG, "PAXSTORE Marketplace not found: ${e.message}")
+            false
+        } catch (e: Exception) {
+            Log.w(TAG, "openPaxMarketplaceDetail failed: ${e.message}")
+            false
         }
     }
 

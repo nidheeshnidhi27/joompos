@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/providers/app_providers.dart';
+import '../../../core/services/pos_auth_api_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../shared/models/models.dart';
 
@@ -12,14 +13,38 @@ class CategoriesScreen extends ConsumerWidget {
     WidgetRef ref, {
     CategoryModel? existing,
   }) async {
-    final biz = ref.read(authProvider).currentBusiness;
+    final auth = ref.read(authProvider);
+    final biz = auth.currentBusiness;
     if (biz?.id == null) return;
 
+    CategoryModel? target = existing;
+    if (existing?.id != null) {
+      try {
+        final fetched =
+            await ref.read(authProvider.notifier).runWithFreshToken<CategoryModel>(
+                  (token) => ref.read(posCategoryApiServiceProvider).getCategory(
+                        accessToken: token,
+                        businessId: biz!.id!,
+                        categoryId: existing!.id!,
+                      ),
+                );
+        target = fetched;
+        await ref.read(posRepositoryProvider).upsertCategoryCache(fetched);
+      } on PosApiException catch (e) {
+        if (!e.isNetworkError && context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(e.message)),
+          );
+        }
+      }
+    }
+
+    if (!context.mounted) return;
     final saved = await showDialog<bool>(
       context: context,
       builder: (_) => _CategoryFormDialog(
         businessId: biz!.id!,
-        existing: existing,
+        existing: target,
       ),
     );
     if (saved == true) {
@@ -32,7 +57,8 @@ class CategoriesScreen extends ConsumerWidget {
     WidgetRef ref,
     CategoryModel cat,
   ) async {
-    final biz = ref.read(authProvider).currentBusiness;
+    final auth = ref.read(authProvider);
+    final biz = auth.currentBusiness;
     if (biz?.id == null || cat.id == null) return;
 
     final confirm = await showDialog<bool>(
@@ -57,26 +83,55 @@ class CategoriesScreen extends ConsumerWidget {
     );
     if (confirm != true) return;
 
-    final outcome = await ref
-        .read(posRepositoryProvider)
-        .deleteOrDeactivateCategory(biz!.id!, cat.id!);
-    triggerDataRefresh(ref);
-    if (context.mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(outcome.message)),
+    final repo = ref.read(posRepositoryProvider);
+    try {
+      final outcome = await ref.read(authProvider.notifier).runWithFreshToken(
+            (token) => ref.read(posCategoryApiServiceProvider).deleteCategory(
+                  accessToken: token,
+                  businessId: biz!.id!,
+                  categoryId: cat.id!,
+                ),
+          );
+      await repo.applyRemoteCategoryDelete(
+        biz!.id!,
+        cat.id!,
+        hardDeleted: outcome.hardDeleted,
       );
+      triggerDataRefresh(ref);
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(outcome.message)),
+        );
+      }
+    } on PosApiException catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(e.message),
+            backgroundColor: AppTheme.dangerRed,
+          ),
+        );
+      }
     }
   }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final categoriesAsync = ref.watch(categoriesFutureProvider);
+    final filterMode = ref.watch(categoryFilterModeProvider);
+    final categoriesAsync = ref.watch(filteredCategoriesFutureProvider);
     final user = ref.watch(authProvider).currentUser;
     final canEdit = user?.role.canManageCatalog ?? false;
 
     return Scaffold(
       appBar: AppBar(
         title: const Text('Categories'),
+        actions: [
+          IconButton(
+            tooltip: 'Refresh',
+            icon: const Icon(Icons.refresh_rounded),
+            onPressed: () => triggerDataRefresh(ref),
+          ),
+        ],
       ),
       floatingActionButton: canEdit
           ? FloatingActionButton.extended(
@@ -87,125 +142,198 @@ class CategoriesScreen extends ConsumerWidget {
               label: const Text('Add Category'),
             )
           : null,
-      body: categoriesAsync.when(
-        data: (categories) {
-          if (categories.isEmpty) {
-            return Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.category_outlined,
-                        size: 56, color: AppTheme.textSecondary),
-                    const SizedBox(height: 12),
-                    const Text(
-                      'No Categories Yet',
-                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+            child: Row(
+              children: [
+                ChoiceChip(
+                  label: const Text('All'),
+                  selected: filterMode == CategoryFilterMode.all,
+                  onSelected: (_) => ref
+                      .read(categoryFilterModeProvider.notifier)
+                      .state = CategoryFilterMode.all,
+                ),
+                const SizedBox(width: 8),
+                ChoiceChip(
+                  label: const Text('Active'),
+                  selected: filterMode == CategoryFilterMode.activeOnly,
+                  onSelected: (_) => ref
+                      .read(categoryFilterModeProvider.notifier)
+                      .state = CategoryFilterMode.activeOnly,
+                ),
+                const SizedBox(width: 8),
+                ChoiceChip(
+                  label: const Text('Inactive'),
+                  selected: filterMode == CategoryFilterMode.inactiveOnly,
+                  onSelected: (_) => ref
+                      .read(categoryFilterModeProvider.notifier)
+                      .state = CategoryFilterMode.inactiveOnly,
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: RefreshIndicator(
+              onRefresh: () async => triggerDataRefresh(ref),
+              child: categoriesAsync.when(
+                data: (categories) {
+                  if (categories.isEmpty) {
+                    return ListView(
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.all(36),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(Icons.category_outlined,
+                                  size: 56, color: AppTheme.textSecondary),
+                              const SizedBox(height: 12),
+                              Text(
+                                filterMode == CategoryFilterMode.inactiveOnly
+                                    ? 'No Inactive Categories'
+                                    : 'No Categories Yet',
+                                style: const TextStyle(
+                                    fontSize: 18, fontWeight: FontWeight.w700),
+                              ),
+                              const SizedBox(height: 6),
+                              const Text(
+                                'Create dynamic categories for your business (e.g. Food, Drinks, Grocery, Accessories).',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: AppTheme.textSecondary),
+                              ),
+                              if (canEdit &&
+                                  filterMode !=
+                                      CategoryFilterMode.inactiveOnly) ...[
+                                const SizedBox(height: 16),
+                                ElevatedButton.icon(
+                                  onPressed: () =>
+                                      _openCategoryDialog(context, ref),
+                                  icon: const Icon(Icons.add),
+                                  label: const Text('Create First Category'),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ],
+                    );
+                  }
+
+                  return ListView.separated(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 90),
+                    itemCount: categories.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 10),
+                    itemBuilder: (ctx, index) {
+                      final cat = categories[index];
+                      return Card(
+                        child: ListTile(
+                          contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 14, vertical: 6),
+                          leading: Container(
+                            width: 44,
+                            height: 44,
+                            decoration: BoxDecoration(
+                              color: cat.color.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Icon(iconForName(cat.iconName),
+                                color: cat.color),
+                          ),
+                          title: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  cat.name,
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.w700),
+                                ),
+                              ),
+                              if (!cat.isActive)
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: AppTheme.borderColor,
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: const Text(
+                                    'Inactive',
+                                    style: TextStyle(
+                                        fontSize: 11,
+                                        color: AppTheme.textSecondary),
+                                  ),
+                                ),
+                            ],
+                          ),
+                          subtitle: Text(
+                            cat.description.isNotEmpty
+                                ? cat.description
+                                : 'Sort order: ${cat.sortOrder}',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: AppTheme.textSecondary,
+                            ),
+                          ),
+                          trailing: canEdit
+                              ? Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    IconButton(
+                                      tooltip: 'Edit',
+                                      icon: const Icon(Icons.edit_outlined),
+                                      onPressed: () => _openCategoryDialog(
+                                        context,
+                                        ref,
+                                        existing: cat,
+                                      ),
+                                    ),
+                                    IconButton(
+                                      tooltip: 'Delete / Deactivate',
+                                      icon: const Icon(
+                                        Icons.delete_outline,
+                                        color: AppTheme.dangerRed,
+                                      ),
+                                      onPressed: () =>
+                                          _deleteCategory(context, ref, cat),
+                                    ),
+                                  ],
+                                )
+                              : null,
+                        ),
+                      );
+                    },
+                  );
+                },
+                loading: () => const Center(child: CircularProgressIndicator()),
+                error: (err, _) => Center(
+                  child: Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'Error: $err',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: AppTheme.dangerRed),
+                        ),
+                        const SizedBox(height: 12),
+                        OutlinedButton.icon(
+                          onPressed: () => triggerDataRefresh(ref),
+                          icon: const Icon(Icons.refresh_rounded),
+                          label: const Text('Retry'),
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: 6),
-                    const Text(
-                      'Create dynamic categories for your business (e.g. Food, Drinks, Grocery, Accessories).',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: AppTheme.textSecondary),
-                    ),
-                    if (canEdit) ...[
-                      const SizedBox(height: 16),
-                      ElevatedButton.icon(
-                        onPressed: () => _openCategoryDialog(context, ref),
-                        icon: const Icon(Icons.add),
-                        label: const Text('Create First Category'),
-                      ),
-                    ],
-                  ],
+                  ),
                 ),
               ),
-            );
-          }
-
-          return ListView.separated(
-            padding: const EdgeInsets.fromLTRB(16, 16, 16, 90),
-            itemCount: categories.length,
-            separatorBuilder: (_, _) => const SizedBox(height: 10),
-            itemBuilder: (ctx, index) {
-              final cat = categories[index];
-              return Card(
-                child: ListTile(
-                  contentPadding:
-                      const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                  leading: Container(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(
-                      color: cat.color.withValues(alpha: 0.14),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Icon(iconForName(cat.iconName), color: cat.color),
-                  ),
-                  title: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          cat.name,
-                          style: const TextStyle(fontWeight: FontWeight.w700),
-                        ),
-                      ),
-                      if (!cat.isActive)
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 8, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: AppTheme.borderColor,
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: const Text(
-                            'Inactive',
-                            style: TextStyle(
-                                fontSize: 11, color: AppTheme.textSecondary),
-                          ),
-                        ),
-                    ],
-                  ),
-                  subtitle: Text(
-                    cat.description.isNotEmpty
-                        ? cat.description
-                        : 'Sort order: ${cat.sortOrder}',
-                    style: const TextStyle(
-                      fontSize: 12,
-                      color: AppTheme.textSecondary,
-                    ),
-                  ),
-                  trailing: canEdit
-                      ? Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            IconButton(
-                              tooltip: 'Edit',
-                              icon: const Icon(Icons.edit_outlined),
-                              onPressed: () => _openCategoryDialog(
-                                context,
-                                ref,
-                                existing: cat,
-                              ),
-                            ),
-                            IconButton(
-                              tooltip: 'Delete / Deactivate',
-                              icon: const Icon(
-                                Icons.delete_outline,
-                                color: AppTheme.dangerRed,
-                              ),
-                              onPressed: () => _deleteCategory(context, ref, cat),
-                            ),
-                          ],
-                        )
-                      : null,
-                ),
-              );
-            },
-          );
-        },
-        loading: () => const Center(child: CircularProgressIndicator()),
-        error: (err, _) => Center(child: Text('Error: $err')),
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -279,11 +407,21 @@ class _CategoryFormDialogState extends ConsumerState<_CategoryFormDialog> {
         isActive: _isActive,
         createdAt: widget.existing?.createdAt ?? DateTime.now(),
       );
-      if (widget.existing == null) {
-        await repo.createCategory(model);
-      } else {
-        await repo.updateCategory(model);
-      }
+      final api = ref.read(posCategoryApiServiceProvider);
+      final saved = await ref.read(authProvider.notifier).runWithFreshToken(
+            (token) => widget.existing == null
+                ? api.createCategory(
+                    accessToken: token,
+                    businessId: widget.businessId,
+                    category: model,
+                  )
+                : api.updateCategory(
+                    accessToken: token,
+                    businessId: widget.businessId,
+                    category: model,
+                  ),
+          );
+      await repo.upsertCategoryCache(saved);
       if (mounted) Navigator.pop(context, true);
     } catch (e) {
       if (!mounted) return;

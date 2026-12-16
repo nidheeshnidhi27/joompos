@@ -1,10 +1,10 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../../core/providers/app_providers.dart';
 import '../../../core/services/item_image_service.dart';
+import '../../../core/services/pos_auth_api_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../shared/models/models.dart';
@@ -45,12 +45,35 @@ class _ItemsScreenState extends ConsumerState<ItemsScreen> {
       return;
     }
 
+    PosItem? target = existing;
+    if (existing?.id != null) {
+      try {
+        final fetched =
+            await ref.read(authProvider.notifier).runWithFreshToken<PosItem>(
+                  (token) => ref.read(posItemApiServiceProvider).getItem(
+                        accessToken: token,
+                        businessId: biz!.id!,
+                        itemId: existing!.id!,
+                      ),
+                );
+        target = fetched;
+        await ref.read(posRepositoryProvider).upsertItemCache(fetched);
+      } on PosApiException catch (e) {
+        if (!e.isNetworkError && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(e.message)),
+          );
+        }
+      }
+    }
+
+    if (!mounted) return;
     final saved = await showDialog<bool>(
       context: context,
       builder: (_) => _ItemFormDialog(
         business: biz!,
         categories: categories,
-        existing: existing,
+        existing: target,
       ),
     );
     if (saved == true) {
@@ -61,13 +84,56 @@ class _ItemsScreenState extends ConsumerState<ItemsScreen> {
   Future<void> _deleteItem(PosItem item) async {
     final biz = ref.read(authProvider).currentBusiness;
     if (biz?.id == null || item.id == null) return;
-    final outcome = await ref
-        .read(posRepositoryProvider)
-        .deleteOrDeactivateItem(biz!.id!, item.id!);
-    triggerDataRefresh(ref);
-    if (mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text(outcome.message)));
+
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Remove "${item.name}"?'),
+        content: const Text(
+          'If this item appears in past sales, it will be safely deactivated instead of deleted to protect order history.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: AppTheme.dangerRed),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Remove'),
+          ),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+
+    try {
+      final outcome = await ref.read(authProvider.notifier).runWithFreshToken(
+            (token) => ref.read(posItemApiServiceProvider).deleteItem(
+                  accessToken: token,
+                  businessId: biz!.id!,
+                  itemId: item.id!,
+                ),
+          );
+      await ref.read(posRepositoryProvider).applyRemoteItemDelete(
+            biz!.id!,
+            item.id!,
+            hardDeleted: outcome.hardDeleted,
+          );
+      triggerDataRefresh(ref);
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text(outcome.message)));
+      }
+    } on PosApiException catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(e.message),
+            backgroundColor: AppTheme.dangerRed,
+          ),
+        );
+      }
     }
   }
 
@@ -89,6 +155,11 @@ class _ItemsScreenState extends ConsumerState<ItemsScreen> {
       appBar: AppBar(
         title: const Text('Items & Menu'),
         actions: [
+          IconButton(
+            tooltip: 'Refresh',
+            icon: const Icon(Icons.refresh_rounded),
+            onPressed: () => triggerDataRefresh(ref),
+          ),
           if (canEdit)
             IconButton(
               tooltip: 'Manage Categories',
@@ -419,6 +490,8 @@ class _ItemFormDialogState extends ConsumerState<_ItemFormDialog> {
   late int _categoryId;
   late int _colorVal;
   late bool _isActive;
+  late bool _sellingPriceIncludesTax;
+  late bool _costPriceIncludesTax;
   String? _imagePath;
   final List<String> _newlyPickedPaths = [];
   bool _pickingImage = false;
@@ -438,7 +511,7 @@ class _ItemFormDialogState extends ConsumerState<_ItemFormDialog> {
       text: e?.costPrice != null ? e!.costPrice!.toStringAsFixed(2) : '',
     );
     _taxCtrl = TextEditingController(
-      text: (e?.taxRate ?? widget.business.defaultTaxRate).toString(),
+      text: e != null ? e.taxRate.toString() : '',
     );
     _stockCtrl = TextEditingController(
       text: e?.stockQuantity?.toString() ?? '',
@@ -451,6 +524,8 @@ class _ItemFormDialogState extends ConsumerState<_ItemFormDialog> {
     _categoryId = initialCat;
     _colorVal = e?.colorValue ?? kCategoryColorPalette.first;
     _isActive = e?.isActive ?? true;
+    _sellingPriceIncludesTax = e?.sellingPriceIncludesTax ?? false;
+    _costPriceIncludesTax = e?.costPriceIncludesTax ?? false;
     _imagePath = e?.imagePath;
   }
 
@@ -511,7 +586,9 @@ class _ItemFormDialogState extends ConsumerState<_ItemFormDialog> {
   Future<void> _save() async {
     final name = _nameCtrl.text.trim();
     final price = double.tryParse(_priceCtrl.text.trim());
-    final tax = double.tryParse(_taxCtrl.text.trim()) ?? 0.0;
+    final rawTax = _taxCtrl.text.trim();
+    final bool hasExplicitTax = rawTax.isNotEmpty;
+    final parsedTax = hasExplicitTax ? double.tryParse(rawTax) : null;
     final cost = _costCtrl.text.trim().isEmpty
         ? null
         : double.tryParse(_costCtrl.text.trim());
@@ -527,6 +604,10 @@ class _ItemFormDialogState extends ConsumerState<_ItemFormDialog> {
       setState(() => _error = 'Enter a valid selling price.');
       return;
     }
+    if (hasExplicitTax && (parsedTax == null || parsedTax < 0 || parsedTax > 100)) {
+      setState(() => _error = 'Enter a valid tax percentage (0 - 100).');
+      return;
+    }
 
     setState(() {
       _saving = true;
@@ -535,29 +616,83 @@ class _ItemFormDialogState extends ConsumerState<_ItemFormDialog> {
 
     try {
       final repo = ref.read(posRepositoryProvider);
+      final api = ref.read(posItemApiServiceProvider);
+      final authNotifier = ref.read(authProvider.notifier);
+      final businessId = widget.business.id!;
       final item = PosItem(
         id: widget.existing?.id,
-        businessId: widget.business.id!,
+        businessId: businessId,
         categoryId: _categoryId,
         name: name,
         skuBarcode: _skuCtrl.text.trim(),
         sellingPrice: price,
         costPrice: cost,
-        taxRate: tax.clamp(0, 100),
+        taxRate: (parsedTax ?? widget.business.defaultTaxRate).clamp(0, 100),
+        sellingPriceIncludesTax: _sellingPriceIncludesTax,
+        costPriceIncludesTax: _costPriceIncludesTax,
         stockQuantity: stock,
         imagePath: _imagePath,
         colorValue: _colorVal,
         isActive: _isActive,
         createdAt: widget.existing?.createdAt ?? DateTime.now(),
       );
-      if (widget.existing == null) {
-        await repo.createItem(item);
-      } else {
-        await repo.updateItem(item);
+
+      PosItem saved = await authNotifier.runWithFreshToken(
+        (token) => widget.existing == null
+            ? api.createItem(
+                accessToken: token,
+                businessId: businessId,
+                item: item,
+                taxRateOverride: parsedTax?.clamp(0, 100),
+                useExplicitTaxRate: hasExplicitTax,
+              )
+            : api.updateItem(
+                accessToken: token,
+                businessId: businessId,
+                item: item,
+                taxRateOverride: parsedTax?.clamp(0, 100),
+                useExplicitTaxRate: hasExplicitTax,
+              ),
+      );
+
+      // Sync item image with backend if newly picked or explicitly removed
+      final pickedNewLocalImage = _imagePath != null &&
+          !isRemoteImageUrl(_imagePath) &&
+          _imagePath != widget.existing?.imagePath;
+      final removedExistingImage =
+          _imagePath == null && widget.existing?.imagePath != null;
+
+      if (saved.id != null && pickedNewLocalImage) {
+        final remoteUrl = await authNotifier.runWithFreshToken(
+          (token) => api.uploadItemImage(
+            accessToken: token,
+            businessId: businessId,
+            itemId: saved.id!,
+            localFilePath: _imagePath!,
+          ),
+        );
+        if (remoteUrl != null && remoteUrl.isNotEmpty) {
+          saved = saved.copyWith(imagePath: remoteUrl);
+        }
+      } else if (saved.id != null && removedExistingImage) {
+        await authNotifier.runWithFreshToken(
+          (token) => api.deleteItemImage(
+            accessToken: token,
+            businessId: businessId,
+            itemId: saved.id!,
+          ),
+        );
+        saved = saved.copyWith(clearImagePath: true);
       }
-      await _cleanupUnusedPickedImages(keepPath: _imagePath);
+
+      await repo.upsertItemCache(saved);
+
+      await _cleanupUnusedPickedImages(
+        keepPath: isRemoteImageUrl(saved.imagePath) ? null : saved.imagePath,
+      );
       if (widget.existing?.imagePath != null &&
-          widget.existing!.imagePath != _imagePath) {
+          !isRemoteImageUrl(widget.existing!.imagePath) &&
+          widget.existing!.imagePath != saved.imagePath) {
         await ItemImageService.deleteManagedImage(widget.existing!.imagePath);
       }
       if (mounted) Navigator.pop(context, true);
@@ -605,11 +740,22 @@ class _ItemFormDialogState extends ConsumerState<_ItemFormDialog> {
                   ClipRRect(
                     borderRadius: BorderRadius.circular(10),
                     child: hasValidItemImage(_imagePath)
-                        ? Image.file(
-                            File(_imagePath!),
+                        ? ItemImageView(
+                            imagePath: _imagePath!,
                             width: 68,
                             height: 68,
                             fit: BoxFit.cover,
+                            errorBuilder: (_) => Container(
+                              width: 68,
+                              height: 68,
+                              color: Color(_colorVal).withValues(alpha: 0.14),
+                              alignment: Alignment.center,
+                              child: Icon(
+                                Icons.broken_image_outlined,
+                                size: 26,
+                                color: Color(_colorVal),
+                              ),
+                            ),
                           )
                         : Container(
                             width: 68,
@@ -768,8 +914,10 @@ class _ItemFormDialogState extends ConsumerState<_ItemFormDialog> {
                     keyboardType: const TextInputType.numberWithOptions(
                       decimal: true,
                     ),
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       labelText: 'Tax (%)',
+                      hintText:
+                          'Default (${widget.business.defaultTaxRate.toStringAsFixed(0)}%)',
                     ),
                   ),
                 ),
@@ -839,6 +987,18 @@ class _ItemFormDialogState extends ConsumerState<_ItemFormDialog> {
               }).toList(),
             ),
             const SizedBox(height: 8),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Selling Price Includes Tax'),
+              value: _sellingPriceIncludesTax,
+              onChanged: (v) => setState(() => _sellingPriceIncludesTax = v),
+            ),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Cost Price Includes Tax'),
+              value: _costPriceIncludesTax,
+              onChanged: (v) => setState(() => _costPriceIncludesTax = v),
+            ),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: const Text('Active (available in POS)'),

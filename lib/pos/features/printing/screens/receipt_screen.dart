@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/providers/app_providers.dart';
+import '../../../core/services/pos_auth_api_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../shared/models/models.dart';
@@ -25,13 +26,70 @@ class ReceiptScreen extends ConsumerStatefulWidget {
 class _ReceiptScreenState extends ConsumerState<ReceiptScreen> {
   bool _showingKot = false;
   bool _isPrinting = false;
+  bool _markingKot = false;
+  late bool _kotPrinted;
   List<PrinterConfig> _printers = [];
   int? _selectedPrinterId;
 
   @override
   void initState() {
     super.initState();
+    _kotPrinted = widget.order.kotPrinted;
     _loadPrinters();
+  }
+
+  Future<void> _syncKotPrintedOnServer(Business biz, {bool showFeedback = false}) async {
+    if (widget.order.id == null) return;
+    if (showFeedback && mounted) setState(() => _markingKot = true);
+    try {
+      await ref.read(authProvider.notifier).runWithFreshToken(
+            (token) => ref.read(posOrderApiServiceProvider).markKotPrinted(
+                  accessToken: token,
+                  businessId: biz.id!,
+                  orderId: widget.order.id!,
+                ),
+          );
+      await ref
+          .read(posRepositoryProvider)
+          .markKotPrinted(biz.id!, widget.order.id!);
+      triggerDataRefresh(ref);
+      if (!mounted) return;
+      setState(() {
+        _kotPrinted = true;
+        _markingKot = false;
+      });
+      if (showFeedback) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Order marked as KOT printed.')),
+        );
+      }
+    } on PosApiException catch (e) {
+      if (e.isNetworkError) {
+        await ref
+            .read(posRepositoryProvider)
+            .markKotPrinted(biz.id!, widget.order.id!);
+        triggerDataRefresh(ref);
+        if (mounted) {
+          setState(() {
+            _kotPrinted = true;
+            _markingKot = false;
+          });
+        }
+        return;
+      }
+      if (!mounted) return;
+      setState(() => _markingKot = false);
+      if (showFeedback) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(e.message),
+            backgroundColor: AppTheme.dangerRed,
+          ),
+        );
+      }
+    } catch (_) {
+      if (mounted) setState(() => _markingKot = false);
+    }
   }
 
   Future<void> _loadPrinters() async {
@@ -96,10 +154,7 @@ class _ReceiptScreenState extends ConsumerState<ReceiptScreen> {
     );
 
     if (_showingKot && result.success && widget.order.id != null) {
-      await ref
-          .read(posRepositoryProvider)
-          .markKotPrinted(biz.id!, widget.order.id!);
-      triggerDataRefresh(ref);
+      await _syncKotPrintedOnServer(biz);
     }
 
     if (!mounted) return;
@@ -163,6 +218,22 @@ class _ReceiptScreenState extends ConsumerState<ReceiptScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                if (_showingKot && !_kotPrinted && widget.order.id != null) ...[
+                  OutlinedButton.icon(
+                    onPressed: _markingKot
+                        ? null
+                        : () => _syncKotPrintedOnServer(biz, showFeedback: true),
+                    icon: _markingKot
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.check_circle_outline_rounded),
+                    label: const Text('Mark KOT Printed'),
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 if (widget.isNewSale) ...[
                   Container(
                     padding: const EdgeInsets.all(18),
@@ -334,6 +405,22 @@ class _ReceiptScreenState extends ConsumerState<ReceiptScreen> {
                 ),
                 const SizedBox(height: 12),
 
+                if (_showingKot && !_kotPrinted && widget.order.id != null) ...[
+                  OutlinedButton.icon(
+                    onPressed: _markingKot
+                        ? null
+                        : () => _syncKotPrintedOnServer(biz, showFeedback: true),
+                    icon: _markingKot
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.check_circle_outline_rounded),
+                    label: const Text('Mark KOT Printed'),
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 if (widget.isNewSale)
                   ElevatedButton.icon(
                     onPressed: () => Navigator.of(context).pop(),

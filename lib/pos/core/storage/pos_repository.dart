@@ -222,6 +222,136 @@ class PosRepository {
     return business;
   }
 
+  /// Upserts the server-authenticated Business, User, and (optionally) default Printer
+  /// into local SQLite using the exact server IDs so offline catalog/orders/printers
+  /// stay aligned with the backend tenant (`business_id`).
+  Future<RegistrationResult> upsertRemoteSession({
+    required Business business,
+    required AppUser user,
+    PrinterConfig? defaultPrinter,
+    String? rawPassword,
+    String? rawPin,
+    bool mergePartialBusiness = false,
+  }) async {
+    final db = await _db;
+    return db.transaction((txn) async {
+      // 1. Upsert Business
+      Business effectiveBusiness = business;
+      if (business.id != null) {
+        final existingBizRows = await txn.query(
+          'businesses',
+          where: 'id = ?',
+          whereArgs: [business.id],
+          limit: 1,
+        );
+        if (existingBizRows.isNotEmpty) {
+          if (mergePartialBusiness) {
+            final existing = Business.fromMap(existingBizRows.first);
+            effectiveBusiness = existing.copyWith(
+              name: business.name,
+              currencyCode: business.currencyCode,
+              currencySymbol: business.currencySymbol,
+            );
+          }
+          await txn.update(
+            'businesses',
+            effectiveBusiness.toMap(),
+            where: 'id = ?',
+            whereArgs: [business.id],
+          );
+        } else {
+          await txn.insert(
+            'businesses',
+            effectiveBusiness.toMap(),
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      } else {
+        final newBizId = await txn.insert('businesses', effectiveBusiness.toMap());
+        effectiveBusiness = effectiveBusiness.copyWith(id: newBizId);
+      }
+
+      final bizId = effectiveBusiness.id!;
+
+      // 2. Upsert User (preserving local passwordHash / pinHash when API doesn't return hashes)
+      AppUser? existingUser;
+      if (user.id != null) {
+        final existingUserRows = await txn.query(
+          'users',
+          where: 'id = ?',
+          whereArgs: [user.id],
+          limit: 1,
+        );
+        if (existingUserRows.isNotEmpty) {
+          existingUser = AppUser.fromMap(existingUserRows.first);
+        }
+      }
+
+      final effectivePasswordHash =
+          (rawPassword != null && rawPassword.isNotEmpty)
+              ? SecurityUtils.hashSecret(rawPassword)
+              : (existingUser?.passwordHash ?? user.passwordHash);
+      final effectivePinHash = (rawPin != null && rawPin.isNotEmpty)
+          ? SecurityUtils.hashSecret(rawPin)
+          : (existingUser?.pinHash ?? user.pinHash);
+
+      AppUser effectiveUser = user.copyWith(
+        businessId: bizId,
+        passwordHash: effectivePasswordHash,
+        pinHash: effectivePinHash,
+      );
+
+      if (effectiveUser.id != null && existingUser != null) {
+        await txn.update(
+          'users',
+          effectiveUser.toMap(),
+          where: 'id = ?',
+          whereArgs: [effectiveUser.id],
+        );
+      } else if (effectiveUser.id != null) {
+        await txn.insert(
+          'users',
+          effectiveUser.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      } else {
+        final newUserId = await txn.insert('users', effectiveUser.toMap());
+        effectiveUser = effectiveUser.copyWith(id: newUserId);
+      }
+
+      // 3. Ensure at least one default Printer exists locally for this business
+      final existingPrinters = await txn.query(
+        'printers',
+        where: 'business_id = ?',
+        whereArgs: [bizId],
+        limit: 1,
+      );
+      if (existingPrinters.isEmpty) {
+        final printerToSave = (defaultPrinter ??
+                PrinterConfig(
+                  businessId: bizId,
+                  name: 'PAX Built-in Thermal Printer',
+                  printerType: 'pax_builtin',
+                  role: 'both',
+                  address: '',
+                  paperWidthMm: 58,
+                  isDefault: true,
+                ))
+            .copyWith(businessId: bizId, isDefault: true);
+        await txn.insert(
+          'printers',
+          printerToSave.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+
+      return RegistrationResult(
+        business: effectiveBusiness,
+        owner: effectiveUser,
+      );
+    });
+  }
+
   // ===========================================================================
   // STAFF / USER MANAGEMENT (Business-Scoped)
   // ===========================================================================
@@ -346,6 +476,140 @@ class PosRepository {
     );
   }
 
+  /// Upserts a single category returned by the backend into local SQLite cache
+  /// preserving its exact server `id`.
+  Future<CategoryModel> upsertCategoryCache(CategoryModel category) async {
+    final db = await _db;
+    if (category.id != null) {
+      final existing = await db.query(
+        'categories',
+        where: 'id = ?',
+        whereArgs: [category.id],
+        limit: 1,
+      );
+      if (existing.isNotEmpty) {
+        await db.update(
+          'categories',
+          category.toMap(),
+          where: 'id = ?',
+          whereArgs: [category.id],
+        );
+        return category;
+      }
+      await db.insert(
+        'categories',
+        category.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      return category;
+    }
+    final id = await db.insert('categories', category.toMap());
+    return category.copyWith(id: id);
+  }
+
+  /// Synchronizes the full list of server categories for [businessId] into local SQLite.
+  /// Removes stale cached categories that are no longer on the server if no local items reference them.
+  Future<void> replaceCategoriesCache(
+    int businessId,
+    List<CategoryModel> remoteCategories,
+  ) async {
+    final db = await _db;
+    await db.transaction((txn) async {
+      final remoteIds = <int>{};
+      for (final cat in remoteCategories) {
+        final scoped = cat.copyWith(businessId: businessId);
+        if (scoped.id != null) {
+          remoteIds.add(scoped.id!);
+          final existing = await txn.query(
+            'categories',
+            where: 'id = ?',
+            whereArgs: [scoped.id],
+            limit: 1,
+          );
+          if (existing.isNotEmpty) {
+            await txn.update(
+              'categories',
+              scoped.toMap(),
+              where: 'id = ?',
+              whereArgs: [scoped.id],
+            );
+          } else {
+            await txn.insert(
+              'categories',
+              scoped.toMap(),
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+          }
+        }
+      }
+
+      // Clean up local cached rows deleted on server (only if unreferenced by local items)
+      final localRows = await txn.query(
+        'categories',
+        columns: ['id'],
+        where: 'business_id = ?',
+        whereArgs: [businessId],
+      );
+      for (final row in localRows) {
+        final localId = row['id'] as int?;
+        if (localId == null || remoteIds.contains(localId)) continue;
+        final itemCount = Sqflite.firstIntValue(
+              await txn.rawQuery(
+                'SELECT COUNT(*) FROM items WHERE business_id = ? AND category_id = ?',
+                [businessId, localId],
+              ),
+            ) ??
+            0;
+        if (itemCount == 0) {
+          await txn.delete(
+            'categories',
+            where: 'id = ? AND business_id = ?',
+            whereArgs: [localId, businessId],
+          );
+        } else {
+          await txn.update(
+            'categories',
+            {'is_active': 0},
+            where: 'id = ? AND business_id = ?',
+            whereArgs: [localId, businessId],
+          );
+        }
+      }
+    });
+  }
+
+  /// Applies a server delete/deactivate outcome to local SQLite cache safely.
+  Future<void> applyRemoteCategoryDelete(
+    int businessId,
+    int categoryId, {
+    required bool hardDeleted,
+  }) async {
+    final db = await _db;
+    if (hardDeleted) {
+      final itemCount = Sqflite.firstIntValue(
+            await db.rawQuery(
+              'SELECT COUNT(*) FROM items WHERE business_id = ? AND category_id = ?',
+              [businessId, categoryId],
+            ),
+          ) ??
+          0;
+      if (itemCount == 0) {
+        await db.delete(
+          'categories',
+          where: 'id = ? AND business_id = ?',
+          whereArgs: [categoryId, businessId],
+        );
+        return;
+      }
+    }
+    await db.update(
+      'categories',
+      {'is_active': 0},
+      where: 'id = ? AND business_id = ?',
+      whereArgs: [categoryId, businessId],
+    );
+  }
+
   // ===========================================================================
   // ITEMS (Business-Scoped, Dynamic)
   // ===========================================================================
@@ -450,6 +714,174 @@ class PosRepository {
       whereArgs: [itemId, businessId],
     );
     return const DeleteOutcome(hardDeleted: true, message: 'Item deleted.');
+  }
+
+  /// Ensures a category row exists locally for [categoryId] before caching an item
+  /// so SQLite foreign key constraints never fail if items load before categories.
+  Future<void> _ensureCategoryRowExists(
+    Transaction txn,
+    int businessId,
+    int categoryId,
+  ) async {
+    final exists = await txn.query(
+      'categories',
+      columns: ['id'],
+      where: 'id = ?',
+      whereArgs: [categoryId],
+      limit: 1,
+    );
+    if (exists.isEmpty) {
+      await txn.insert(
+        'categories',
+        CategoryModel(
+          id: categoryId,
+          businessId: businessId,
+          name: 'Category #$categoryId',
+          createdAt: DateTime.now(),
+        ).toMap(),
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+    }
+  }
+
+  /// Upserts a single server item into local SQLite cache preserving its exact server `id`.
+  Future<PosItem> upsertItemCache(PosItem item) async {
+    final db = await _db;
+    return db.transaction((txn) async {
+      if (item.categoryId > 0) {
+        await _ensureCategoryRowExists(txn, item.businessId, item.categoryId);
+      }
+      if (item.id != null) {
+        final existing = await txn.query(
+          'items',
+          where: 'id = ?',
+          whereArgs: [item.id],
+          limit: 1,
+        );
+        if (existing.isNotEmpty) {
+          await txn.update(
+            'items',
+            item.toMap(),
+            where: 'id = ?',
+            whereArgs: [item.id],
+          );
+          return item;
+        }
+        await txn.insert(
+          'items',
+          item.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        return item;
+      }
+      final id = await txn.insert('items', item.toMap());
+      return item.copyWith(id: id);
+    });
+  }
+
+  /// Synchronizes the full list of server items for [businessId] into local SQLite cache.
+  Future<void> replaceItemsCache(
+    int businessId,
+    List<PosItem> remoteItems,
+  ) async {
+    final db = await _db;
+    await db.transaction((txn) async {
+      final remoteIds = <int>{};
+      for (final item in remoteItems) {
+        final scoped = item.copyWith(businessId: businessId);
+        if (scoped.categoryId > 0) {
+          await _ensureCategoryRowExists(txn, businessId, scoped.categoryId);
+        }
+        if (scoped.id != null) {
+          remoteIds.add(scoped.id!);
+          final existing = await txn.query(
+            'items',
+            where: 'id = ?',
+            whereArgs: [scoped.id],
+            limit: 1,
+          );
+          if (existing.isNotEmpty) {
+            await txn.update(
+              'items',
+              scoped.toMap(),
+              where: 'id = ?',
+              whereArgs: [scoped.id],
+            );
+          } else {
+            await txn.insert(
+              'items',
+              scoped.toMap(),
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+          }
+        }
+      }
+
+      // Clean up stale cached items removed on server (if unreferenced by local order_items)
+      final localRows = await txn.query(
+        'items',
+        columns: ['id'],
+        where: 'business_id = ?',
+        whereArgs: [businessId],
+      );
+      for (final row in localRows) {
+        final localId = row['id'] as int?;
+        if (localId == null || remoteIds.contains(localId)) continue;
+        final usedCount = Sqflite.firstIntValue(
+              await txn.rawQuery(
+                'SELECT COUNT(*) FROM order_items WHERE item_id = ?',
+                [localId],
+              ),
+            ) ??
+            0;
+        if (usedCount == 0) {
+          await txn.delete(
+            'items',
+            where: 'id = ? AND business_id = ?',
+            whereArgs: [localId, businessId],
+          );
+        } else {
+          await txn.update(
+            'items',
+            {'is_active': 0},
+            where: 'id = ? AND business_id = ?',
+            whereArgs: [localId, businessId],
+          );
+        }
+      }
+    });
+  }
+
+  /// Applies a server delete/deactivate outcome to local SQLite cache safely.
+  Future<void> applyRemoteItemDelete(
+    int businessId,
+    int itemId, {
+    required bool hardDeleted,
+  }) async {
+    final db = await _db;
+    if (hardDeleted) {
+      final usedCount = Sqflite.firstIntValue(
+            await db.rawQuery(
+              'SELECT COUNT(*) FROM order_items WHERE item_id = ?',
+              [itemId],
+            ),
+          ) ??
+          0;
+      if (usedCount == 0) {
+        await db.delete(
+          'items',
+          where: 'id = ? AND business_id = ?',
+          whereArgs: [itemId, businessId],
+        );
+        return;
+      }
+    }
+    await db.update(
+      'items',
+      {'is_active': 0},
+      where: 'id = ? AND business_id = ?',
+      whereArgs: [itemId, businessId],
+    );
   }
 
   /// Optional helper invoked ONLY when the user explicitly clicks "Load Sample Catalogue".
@@ -594,6 +1026,7 @@ class PosRepository {
     required String idempotencyKey,
     required List<PaymentAllocation> allocations,
     String? providerRef,
+    double tipAmount = 0.0,
     String tableNumber = '',
     String notes = '',
     bool kotPrinted = false,
@@ -658,7 +1091,10 @@ class PosRepository {
     final roundedSubtotal = double.parse(rawSubtotal.toStringAsFixed(2));
     final roundedDiscounts = double.parse(totalDiscounts.toStringAsFixed(2));
     final roundedTax = double.parse(taxTotal.toStringAsFixed(2));
-    final roundedGrand = double.parse(grandTotal.toStringAsFixed(2));
+    final roundedTip =
+        double.parse(tipAmount.clamp(0.0, double.infinity).toStringAsFixed(2));
+    final roundedGrand =
+        double.parse((grandTotal + roundedTip).toStringAsFixed(2));
 
     // Validate split/payment allocations cover the grand total
     final allocatedSum = allocations.fold<double>(0.0, (s, a) => s + a.amount);
@@ -687,6 +1123,7 @@ class PosRepository {
         subtotal: roundedSubtotal,
         discountTotal: roundedDiscounts,
         taxTotal: roundedTax,
+        tipAmount: roundedTip,
         grandTotal: roundedGrand,
         paymentMethod: paymentMethod,
         paymentStatus: 'paid',
@@ -799,6 +1236,7 @@ class PosRepository {
         subtotal: roundedSubtotal,
         discountTotal: roundedDiscounts,
         taxTotal: roundedTax,
+        tipAmount: roundedTip,
         grandTotal: roundedGrand,
         paymentMethod: paymentMethod,
         paymentStatus: 'paid',
@@ -824,6 +1262,83 @@ class PosRepository {
           allocations: savedAllocations,
         ),
       );
+    });
+  }
+
+  /// Caches a server-synced [OrderRecord] (with its items and payment) into SQLite
+  /// using the backend's exact IDs so Sales History, Reports, and Receipts stay aligned.
+  Future<OrderRecord> upsertRemoteOrder(OrderRecord order) async {
+    final db = await _db;
+    return db.transaction((txn) async {
+      int orderId;
+      final existingByUuid = await txn.query(
+        'orders',
+        columns: ['id'],
+        where: 'client_uuid = ?',
+        whereArgs: [order.clientUuid],
+        limit: 1,
+      );
+      final existingById = order.id != null
+          ? await txn.query(
+              'orders',
+              columns: ['id'],
+              where: 'id = ?',
+              whereArgs: [order.id],
+              limit: 1,
+            )
+          : const <Map<String, Object?>>[];
+
+      final existingRow = existingById.isNotEmpty
+          ? existingById.first
+          : (existingByUuid.isNotEmpty ? existingByUuid.first : null);
+
+      final normalized = order.copyWith(syncStatus: 'synced');
+      if (existingRow != null) {
+        orderId = existingRow['id'] as int;
+        await txn.update(
+          'orders',
+          normalized.copyWith(id: orderId).toMap(),
+          where: 'id = ?',
+          whereArgs: [orderId],
+        );
+      } else {
+        orderId = await txn.insert(
+          'orders',
+          normalized.toMap(),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
+
+      if (normalized.items.isNotEmpty) {
+        await txn.delete('order_items', where: 'order_id = ?', whereArgs: [orderId]);
+        for (final item in normalized.items) {
+          await txn.insert(
+            'order_items',
+            item.toMap(orderId),
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      }
+
+      if (normalized.payment != null) {
+        final pay = normalized.payment!;
+        await txn.delete('payment_allocations', where: 'order_id = ?', whereArgs: [orderId]);
+        await txn.delete('payments', where: 'order_id = ?', whereArgs: [orderId]);
+        final payId = await txn.insert(
+          'payments',
+          pay.toMap(orderId),
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+        for (final alloc in pay.allocations) {
+          await txn.insert(
+            'payment_allocations',
+            alloc.toMap(payId, orderId),
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      }
+
+      return normalized.copyWith(id: orderId);
     });
   }
 

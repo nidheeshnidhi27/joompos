@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:uuid/uuid.dart';
 import '../../../core/providers/app_providers.dart';
 import '../../../core/services/joopay_service.dart';
+import '../../../core/services/pos_auth_api_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../joopay_live_bridge.dart';
@@ -21,9 +22,11 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
 
   late PaymentMethodType _method;
   late String _idempotencyKey;
+  late String _clientUuid;
 
-  // Cash controls
+  // Cash & Tip controls
   final _cashTenderedCtrl = TextEditingController();
+  final _tipCtrl = TextEditingController();
 
   // Split controls
   final _splitCashCtrl = TextEditingController();
@@ -36,10 +39,69 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
   String? _statusMessage;
   bool _isError = false;
 
+  double _effectiveOrderDiscount(Business biz, CartState cart) {
+    if (cart.orderDiscountValue > 0) return cart.orderDiscountAmount;
+    final defType = biz.defaultDiscountType;
+    final defVal = biz.defaultDiscountValue;
+    if (defType == null || defVal <= 0) return 0.0;
+    final raw = defType == 'percent'
+        ? cart.afterItemDiscounts * (defVal.clamp(0, 100) / 100.0)
+        : defVal;
+    return raw.clamp(0.0, cart.afterItemDiscounts);
+  }
+
+  double _effectiveTaxTotal(Business biz, CartState cart) {
+    final orderDisc = _effectiveOrderDiscount(biz, cart);
+    final ratio = cart.afterItemDiscounts > 0
+        ? (orderDisc / cart.afterItemDiscounts)
+        : 0.0;
+    double tax = 0.0;
+    for (final line in cart.lines) {
+      final net = line.netBeforeTax * (1.0 - ratio);
+      tax += net * (line.item.taxRate / 100.0);
+    }
+    return tax;
+  }
+
+  double _effectiveBaseTotal(Business biz, CartState cart) {
+    final orderDisc = _effectiveOrderDiscount(biz, cart);
+    final tax = _effectiveTaxTotal(biz, cart);
+    return (cart.afterItemDiscounts - orderDisc) + tax;
+  }
+
+  double _currentTip(Business biz) {
+    if (!biz.tipsEnabled) return 0.0;
+    final val = double.tryParse(_tipCtrl.text.trim()) ?? 0.0;
+    return val < 0 ? 0.0 : double.parse(val.toStringAsFixed(2));
+  }
+
+  double _effectiveGrandTotal(Business biz, CartState cart) {
+    return double.parse(
+      (_effectiveBaseTotal(biz, cart) + _currentTip(biz)).toStringAsFixed(2),
+    );
+  }
+
+  void _applyTipAmount(Business biz, CartState cart, double tip) {
+    final oldGrand = _effectiveGrandTotal(biz, cart);
+    final wasExact =
+        ((double.tryParse(_cashTenderedCtrl.text.trim()) ?? -1) - oldGrand)
+                .abs() <
+            0.01;
+    final cleanTip = tip <= 0 ? 0.0 : double.parse(tip.toStringAsFixed(2));
+    _tipCtrl.text = cleanTip > 0 ? cleanTip.toStringAsFixed(2) : '';
+    _idempotencyKey = _uuid.v4();
+    final newGrand = _effectiveGrandTotal(biz, cart);
+    if (wasExact || (double.tryParse(_cashTenderedCtrl.text.trim()) ?? 0) < newGrand) {
+      _cashTenderedCtrl.text = newGrand.toStringAsFixed(2);
+    }
+    setState(() {});
+  }
+
   @override
   void initState() {
     super.initState();
     _idempotencyKey = _uuid.v4();
+    _clientUuid = _uuid.v4();
     final biz = ref.read(authProvider).currentBusiness;
     if (biz?.cashEnabled == true) {
       _method = PaymentMethodType.cash;
@@ -49,7 +111,8 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
       _method = PaymentMethodType.split;
     }
 
-    final total = ref.read(cartProvider).grandTotal;
+    final cart = ref.read(cartProvider);
+    final total = biz != null ? _effectiveGrandTotal(biz, cart) : cart.grandTotal;
     _cashTenderedCtrl.text = total.toStringAsFixed(2);
     _splitCashCtrl.text = (total / 2).toStringAsFixed(2);
   }
@@ -57,12 +120,14 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
   @override
   void dispose() {
     _cashTenderedCtrl.dispose();
+    _tipCtrl.dispose();
     _splitCashCtrl.dispose();
     super.dispose();
   }
 
   Future<void> _completeCashPayment(Business biz, AppUser user, CartState cart) async {
-    final grand = double.parse(cart.grandTotal.toStringAsFixed(2));
+    final tip = _currentTip(biz);
+    final grand = _effectiveGrandTotal(biz, cart);
     final tendered = double.tryParse(_cashTenderedCtrl.text.trim()) ?? 0.0;
     if (tendered + 0.001 < grand) {
       setState(() {
@@ -75,34 +140,93 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
     setState(() {
       _isProcessing = true;
       _isError = false;
-      _statusMessage = 'Recording cash sale locally...';
+      _statusMessage = 'Submitting cash order to server...';
     });
 
+    final hasManualOrderDisc = cart.orderDiscountValue > 0;
+    final effectiveOrderDisc = _effectiveOrderDiscount(biz, cart);
+
     try {
-      final change = (tendered - grand).clamp(0.0, double.infinity);
-      final order = await ref.read(posRepositoryProvider).createCompletedOrder(
-            businessId: biz.id!,
-            cashier: user,
-            cartLines: cart.lines,
-            orderDiscountAmount: cart.orderDiscountAmount,
-            paymentMethod: PaymentMethodType.cash,
-            amountTendered: tendered,
-            changeDue: change,
-            idempotencyKey: _idempotencyKey,
-            allocations: [
-              PaymentAllocation(
-                tenderType: 'cash',
-                amount: grand,
-                status: 'verified',
-                createdAt: DateTime.now(),
-              ),
-            ],
-            tableNumber: cart.tableNumber,
-            notes: cart.orderNotes,
-            kotPrinted: cart.kotSent,
-          );
-      _finishOrder(order);
+      final remoteOrder =
+          await ref.read(authProvider.notifier).runWithFreshToken(
+                (token) => ref.read(posOrderApiServiceProvider).createOrder(
+                      accessToken: token,
+                      businessId: biz.id!,
+                      clientUuid: _clientUuid,
+                      idempotencyKey: _idempotencyKey,
+                      cartLines: cart.lines,
+                      paymentMethod: 'cash',
+                      amountTendered: tendered,
+                      tableNumber: cart.tableNumber,
+                      notes: cart.orderNotes,
+                      kotPrinted: cart.kotSent,
+                      includeOrderDiscount: hasManualOrderDisc,
+                      orderDiscountType:
+                          hasManualOrderDisc ? cart.orderDiscountType : null,
+                      orderDiscountValue:
+                          hasManualOrderDisc ? cart.orderDiscountValue : 0.0,
+                      tipAmount: tip,
+                      fallbackCashierId: user.id,
+                      fallbackCashierName: user.name,
+                    ),
+              );
+      final cached =
+          await ref.read(posRepositoryProvider).upsertRemoteOrder(remoteOrder);
+      _finishOrder(cached);
+    } on PosApiException catch (e) {
+      if (e.isNetworkError) {
+        // Offline-first fallback: record locally in SQLite + sync_queue
+        try {
+          final change = (tendered - grand).clamp(0.0, double.infinity);
+          final localOrder =
+              await ref.read(posRepositoryProvider).createCompletedOrder(
+                    businessId: biz.id!,
+                    cashier: user,
+                    cartLines: cart.lines,
+                    orderDiscountAmount: effectiveOrderDisc,
+                    paymentMethod: PaymentMethodType.cash,
+                    amountTendered: tendered,
+                    changeDue: change,
+                    idempotencyKey: _idempotencyKey,
+                    tipAmount: tip,
+                    allocations: [
+                      PaymentAllocation(
+                        tenderType: 'cash',
+                        amount: grand,
+                        status: 'verified',
+                        createdAt: DateTime.now(),
+                      ),
+                    ],
+                    tableNumber: cart.tableNumber,
+                    notes: cart.orderNotes,
+                    kotPrinted: cart.kotSent,
+                  );
+          _finishOrder(localOrder);
+          return;
+        } catch (localErr) {
+          if (!mounted) return;
+          setState(() {
+            _isProcessing = false;
+            _isError = true;
+            _statusMessage = localErr.toString().replaceFirst('Bad state: ', '');
+          });
+          return;
+        }
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _isProcessing = false;
+        _isError = true;
+        _statusMessage = e.message;
+        // On 409 IDEMPOTENCY_CONFLICT rotate keys so next attempt is fresh
+        if (e.statusCode == 409) {
+          _idempotencyKey = _uuid.v4();
+          _clientUuid = _uuid.v4();
+        }
+      });
     } catch (e) {
+      if (!mounted) return;
       setState(() {
         _isProcessing = false;
         _isError = true;
@@ -112,7 +236,9 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
   }
 
   Future<void> _completeCardPayment(Business biz, AppUser user, CartState cart) async {
-    final grand = double.parse(cart.grandTotal.toStringAsFixed(2));
+    final tip = _currentTip(biz);
+    final grand = _effectiveGrandTotal(biz, cart);
+    final effectiveOrderDisc = _effectiveOrderDiscount(biz, cart);
 
     setState(() {
       _isProcessing = true;
@@ -145,12 +271,13 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
             businessId: biz.id!,
             cashier: user,
             cartLines: cart.lines,
-            orderDiscountAmount: cart.orderDiscountAmount,
+            orderDiscountAmount: effectiveOrderDisc,
             paymentMethod: PaymentMethodType.card,
             amountTendered: grand,
             changeDue: 0.0,
             idempotencyKey: _idempotencyKey,
             providerRef: result.providerRef,
+            tipAmount: tip,
             allocations: [
               PaymentAllocation(
                 tenderType: 'card',
@@ -175,7 +302,9 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
   }
 
   Future<void> _completeSplitPayment(Business biz, AppUser user, CartState cart) async {
-    final grand = double.parse(cart.grandTotal.toStringAsFixed(2));
+    final tip = _currentTip(biz);
+    final grand = _effectiveGrandTotal(biz, cart);
+    final effectiveOrderDisc = _effectiveOrderDiscount(biz, cart);
     final cashPart = double.tryParse(_splitCashCtrl.text.trim()) ?? 0.0;
     final cardPart = double.parse((grand - cashPart).toStringAsFixed(2));
 
@@ -222,12 +351,13 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
             businessId: biz.id!,
             cashier: user,
             cartLines: cart.lines,
-            orderDiscountAmount: cart.orderDiscountAmount,
+            orderDiscountAmount: effectiveOrderDisc,
             paymentMethod: PaymentMethodType.split,
             amountTendered: grand,
             changeDue: 0.0,
             idempotencyKey: _idempotencyKey,
             providerRef: cardResult.providerRef,
+            tipAmount: tip,
             allocations: [
               PaymentAllocation(
                 tenderType: 'cash',
@@ -277,7 +407,12 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
 
     if (biz == null || user == null) return const SizedBox.shrink();
     final sym = biz.currencySymbol;
-    final grand = double.parse(cart.grandTotal.toStringAsFixed(2));
+    final baseTotal = _effectiveBaseTotal(biz, cart);
+    final tip = _currentTip(biz);
+    final effectiveDiscounts =
+        cart.itemDiscountsTotal + _effectiveOrderDiscount(biz, cart);
+    final effectiveTax = _effectiveTaxTotal(biz, cart);
+    final grand = _effectiveGrandTotal(biz, cart);
     final cashTendered = double.tryParse(_cashTenderedCtrl.text.trim()) ?? 0.0;
     final changeDue = (cashTendered - grand).clamp(0.0, double.infinity);
 
@@ -351,16 +486,111 @@ class _PaymentScreenState extends ConsumerState<PaymentScreen> {
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        '${cart.totalItemCount} items • Tax: ${Formatters.currency(cart.taxTotal, symbol: sym)} • Disc: ${Formatters.currency(cart.totalDiscounts, symbol: sym)}',
+                        '${cart.totalItemCount} items • Tax: ${Formatters.currency(effectiveTax, symbol: sym)} • Disc: ${Formatters.currency(effectiveDiscounts, symbol: sym)}${tip > 0 ? ' • Tip: ${Formatters.currency(tip, symbol: sym)}' : ''}',
                         style: const TextStyle(
                           color: AppTheme.textSecondary,
                           fontSize: 12,
                         ),
                       ),
+                      if (cart.orderDiscountValue <= 0 &&
+                          biz.defaultDiscountType != null &&
+                          biz.defaultDiscountValue > 0) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          'Business default discount applied (${biz.defaultDiscountType == 'percent' ? '${biz.defaultDiscountValue}%' : Formatters.currency(biz.defaultDiscountValue, symbol: sym)})',
+                          style: const TextStyle(
+                            color: AppTheme.accentTeal,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),
                 const SizedBox(height: 16),
+
+                // Optional Tip Selector (shown when tips_enabled is true in business settings)
+                if (biz.tipsEnabled) ...[
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(14),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              const Text(
+                                'Add Tip (Optional)',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                              if (tip > 0)
+                                Text(
+                                  Formatters.currency(tip, symbol: sym),
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    color: AppTheme.accentTeal,
+                                  ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: [
+                              ChoiceChip(
+                                label: const Text('No Tip'),
+                                selected: tip == 0,
+                                onSelected: _isProcessing
+                                    ? null
+                                    : (_) => _applyTipAmount(biz, cart, 0.0),
+                              ),
+                              for (final pct in [5, 10, 15])
+                                ChoiceChip(
+                                  label: Text('$pct%'),
+                                  selected: (tip - (baseTotal * pct / 100.0))
+                                          .abs() <
+                                      0.02 &&
+                                      tip > 0,
+                                  onSelected: _isProcessing
+                                      ? null
+                                      : (_) => _applyTipAmount(
+                                            biz,
+                                            cart,
+                                            baseTotal * pct / 100.0,
+                                          ),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          TextField(
+                            controller: _tipCtrl,
+                            enabled: !_isProcessing,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                            ),
+                            decoration: InputDecoration(
+                              labelText: 'Custom Tip ($sym)',
+                              hintText: '0.00',
+                              isDense: true,
+                              prefixIcon: const Icon(Icons.volunteer_activism_outlined),
+                            ),
+                            onChanged: (_) {
+                              _idempotencyKey = _uuid.v4();
+                              setState(() {});
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                ],
 
                 // Payment Method Selector
                 SegmentedButton<PaymentMethodType>(

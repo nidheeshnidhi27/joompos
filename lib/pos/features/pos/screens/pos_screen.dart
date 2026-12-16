@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/providers/app_providers.dart';
@@ -6,6 +5,7 @@ import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../shared/models/models.dart';
 import '../../../shared/widgets/item_image_widget.dart';
+import '../../dashboard/screens/dashboard_screen.dart';
 import '../../items/screens/items_screen.dart';
 import '../../payment/screens/payment_screen.dart';
 
@@ -205,8 +205,8 @@ class _PosScreenState extends ConsumerState<PosScreen> {
     final business = ref.watch(authProvider).currentBusiness;
     if (business == null) return const SizedBox.shrink();
 
-    final categoriesAsync = ref.watch(categoriesFutureProvider);
-    final itemsAsync = ref.watch(itemsFutureProvider);
+    final categoriesAsync = ref.watch(activeCategoriesFutureProvider);
+    final itemsAsync = ref.watch(activeItemsFutureProvider);
     final cart = ref.watch(cartProvider);
     final sym = business.currencySymbol;
 
@@ -237,8 +237,48 @@ class _PosScreenState extends ConsumerState<PosScreen> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('New Sale (POS)'),
+        title: const Text('Sale'),
         actions: [
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: () => Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const DashboardScreen()),
+              ),
+              child: Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: AppTheme.surfaceElevated,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppTheme.borderColor),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.dashboard_rounded,
+                      color: Colors.white,
+                      size: 16,
+                    ),
+                    SizedBox(width: 5),
+                    Text(
+                      'Dashboard',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
           if (exitToJoopay != null)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
@@ -306,6 +346,10 @@ class _PosScreenState extends ConsumerState<PosScreen> {
             categories: activeCategories,
             items: filteredItems,
             allActiveItemsCount: activeItems.length,
+            isLoadingItems: itemsAsync.isLoading && activeItems.isEmpty,
+            loadError: (itemsAsync.hasError && activeItems.isEmpty)
+                ? itemsAsync.error.toString()
+                : null,
             qtyByItemId: qtyByItemId,
             isWide: isWide,
             sym: sym,
@@ -423,6 +467,8 @@ class _PosScreenState extends ConsumerState<PosScreen> {
     required List<CategoryModel> categories,
     required List<PosItem> items,
     required int allActiveItemsCount,
+    required bool isLoadingItems,
+    required String? loadError,
     required Map<int?, int> qtyByItemId,
     required bool isWide,
     required String sym,
@@ -507,8 +553,53 @@ class _PosScreenState extends ConsumerState<PosScreen> {
 
         // Product Grid
         Expanded(
-          child: allActiveItemsCount == 0
-              ? Center(
+          child: isLoadingItems
+              ? const Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      CircularProgressIndicator(),
+                      SizedBox(height: 12),
+                      Text(
+                        'Loading products...',
+                        style: TextStyle(
+                          color: AppTheme.textSecondary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : loadError != null
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(
+                              Icons.cloud_off_rounded,
+                              size: 48,
+                              color: AppTheme.dangerRed,
+                            ),
+                            const SizedBox(height: 10),
+                            Text(
+                              loadError,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(color: AppTheme.dangerRed),
+                            ),
+                            const SizedBox(height: 14),
+                            ElevatedButton.icon(
+                              onPressed: () => triggerDataRefresh(ref),
+                              icon: const Icon(Icons.refresh_rounded),
+                              label: const Text('Retry'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    )
+                  : allActiveItemsCount == 0
+                      ? Center(
                   child: Padding(
                     padding: const EdgeInsets.all(24),
                     child: Column(
@@ -587,10 +678,10 @@ class _PosScreenState extends ConsumerState<PosScreen> {
                                         CrossAxisAlignment.stretch,
                                     children: [
                                       Expanded(
-                                        child: Image.file(
-                                          File(item.imagePath!),
+                                        child: ItemImageView(
+                                          imagePath: item.imagePath!,
                                           fit: BoxFit.cover,
-                                          errorBuilder: (_, _, _) => Container(
+                                          errorBuilder: (_) => Container(
                                             color: Color(item.colorValue)
                                                 .withValues(alpha: 0.14),
                                             alignment: Alignment.center,

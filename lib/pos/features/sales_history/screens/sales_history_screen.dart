@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/providers/app_providers.dart';
+import '../../../core/services/pos_auth_api_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/formatters.dart';
 import '../../../shared/models/models.dart';
@@ -25,6 +26,7 @@ class _SalesHistoryScreenState extends ConsumerState<SalesHistoryScreen> {
 
   List<OrderRecord> _orders = [];
   bool _loading = true;
+  String? _loadError;
 
   @override
   void initState() {
@@ -69,8 +71,46 @@ class _SalesHistoryScreenState extends ConsumerState<SalesHistoryScreen> {
   Future<void> _loadOrders() async {
     final biz = ref.read(authProvider).currentBusiness;
     if (biz?.id == null) return;
-    setState(() => _loading = true);
+    setState(() {
+      _loading = true;
+      _loadError = null;
+    });
     final (start, end) = _resolveDateRange();
+
+    try {
+      final remote = await ref.read(authProvider.notifier).runWithFreshToken(
+            (token) => ref.read(posOrderApiServiceProvider).listOrders(
+                  accessToken: token,
+                  businessId: biz!.id!,
+                  startDate: start,
+                  endDate: end,
+                  status: _statusFilter,
+                  paymentMethod: _paymentFilter,
+                  search: _searchQuery,
+                  page: 1,
+                  limit: 50,
+                ),
+          );
+      if (!mounted) return;
+      setState(() {
+        _orders = remote;
+        _loading = false;
+      });
+      return;
+    } on PosApiException catch (e) {
+      if (!e.isNetworkError) {
+        if (!mounted) return;
+        setState(() {
+          _loadError = e.message;
+          _loading = false;
+        });
+        return;
+      }
+      debugPrint('[POS-ORDER] Sales history offline fallback: ${e.message}');
+    } catch (e) {
+      debugPrint('[POS-ORDER] Sales history fallback error: $e');
+    }
+
     final list = await ref.read(posRepositoryProvider).getSalesHistory(
           biz!.id!,
           startDate: start,
@@ -112,136 +152,239 @@ class _SalesHistoryScreenState extends ConsumerState<SalesHistoryScreen> {
     final user = ref.read(authProvider).currentUser;
     if (biz?.id == null || summaryOrder.id == null) return;
 
-    final fullOrder = await ref
-        .read(posRepositoryProvider)
-        .getOrderDetail(biz!.id!, summaryOrder.id!);
-    if (!mounted || fullOrder == null) return;
+    OrderRecord? fullOrder;
+    try {
+      final fetched = await ref.read(authProvider.notifier).runWithFreshToken(
+            (token) => ref.read(posOrderApiServiceProvider).getOrder(
+                  accessToken: token,
+                  businessId: biz!.id!,
+                  orderId: summaryOrder.id!,
+                ),
+          );
+      fullOrder =
+          await ref.read(posRepositoryProvider).upsertRemoteOrder(fetched);
+    } on PosApiException catch (e) {
+      if (!e.isNetworkError && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(e.message),
+            backgroundColor: AppTheme.dangerRed,
+          ),
+        );
+      }
+      fullOrder = await ref
+              .read(posRepositoryProvider)
+              .getOrderDetail(biz!.id!, summaryOrder.id!) ??
+          summaryOrder;
+    } catch (_) {
+      fullOrder = await ref
+              .read(posRepositoryProvider)
+              .getOrderDetail(biz!.id!, summaryOrder.id!) ??
+          summaryOrder;
+    }
+    if (!mounted) return;
 
-    final sym = biz.currencySymbol;
+    final sym = biz!.currencySymbol;
+    OrderRecord currentOrder = fullOrder;
+    bool markingKot = false;
+
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (ctx) => Padding(
-        padding: const EdgeInsets.all(18),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '${fullOrder.receiptNumber} (${fullOrder.orderNumber})',
-                        style: const TextStyle(
-                          fontSize: 17,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                      Text(
-                        '${Formatters.dateTime(fullOrder.createdAt)} • ${fullOrder.cashierName}',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          color: AppTheme.textSecondary,
-                        ),
-                      ),
-                    ],
-                  ),
-                  _statusChip(fullOrder.orderStatus),
-                ],
-              ),
-              const Divider(height: 20),
-              ...fullOrder.items.map((item) => Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            '${item.quantity}x ${item.itemNameSnapshot}',
-                            style: const TextStyle(fontWeight: FontWeight.w600),
-                          ),
-                        ),
-                        Text(
-                          Formatters.currency(item.lineTotal, symbol: sym),
-                          style: const TextStyle(fontWeight: FontWeight.w700),
-                        ),
-                      ],
-                    ),
-                  )),
-              const Divider(height: 20),
-              _kvRow('Subtotal', Formatters.currency(fullOrder.subtotal, symbol: sym)),
-              if (fullOrder.discountTotal > 0)
-                _kvRow('Discount',
-                    '-${Formatters.currency(fullOrder.discountTotal, symbol: sym)}'),
-              if (fullOrder.taxTotal > 0)
-                _kvRow('Tax', Formatters.currency(fullOrder.taxTotal, symbol: sym)),
-              _kvRow(
-                'Grand Total',
-                Formatters.currency(fullOrder.grandTotal, symbol: sym),
-                bold: true,
-              ),
-              const SizedBox(height: 8),
-              _kvRow('Payment Method', fullOrder.paymentMethod.label),
-              if (fullOrder.payment != null) ...[
-                for (final alloc in fullOrder.payment!.allocations)
-                  _kvRow(
-                    '  • ${alloc.tenderType.toUpperCase()}',
-                    Formatters.currency(alloc.amount, symbol: sym),
-                  ),
-                if (fullOrder.payment!.providerRef != null)
-                  _kvRow('Provider Ref', fullOrder.payment!.providerRef!),
-              ],
-              _kvRow('Sync Status', fullOrder.syncStatus.toUpperCase()),
-              const SizedBox(height: 16),
-              Row(
-                children: [
-                  Expanded(
-                    child: ElevatedButton.icon(
-                      onPressed: () {
-                        Navigator.pop(ctx);
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (_) => ReceiptScreen(
-                              order: fullOrder,
-                              isReprint: true,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheetState) => Padding(
+          padding: const EdgeInsets.all(18),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${currentOrder.receiptNumber} (${currentOrder.orderNumber})',
+                            style: const TextStyle(
+                              fontSize: 17,
+                              fontWeight: FontWeight.w800,
                             ),
                           ),
-                        );
-                      },
-                      icon: const Icon(Icons.print_rounded),
-                      label: const Text('View / Reprint'),
-                    ),
-                  ),
-                  if ((user?.role.canRefund ?? false) &&
-                      fullOrder.orderStatus == 'completed') ...[
-                    const SizedBox(width: 10),
-                    OutlinedButton.icon(
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: AppTheme.dangerRed,
-                        side: const BorderSide(color: AppTheme.dangerRed),
+                          Text(
+                            '${Formatters.dateTime(currentOrder.createdAt)} • ${currentOrder.cashierName}',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: AppTheme.textSecondary,
+                            ),
+                          ),
+                        ],
                       ),
-                      onPressed: () async {
-                        await ref.read(posRepositoryProvider).refundOrder(
-                              biz.id!,
-                              fullOrder.id!,
-                              user?.id,
-                            );
-                        triggerDataRefresh(ref);
-                        if (ctx.mounted) Navigator.pop(ctx);
-                        await _loadOrders();
-                      },
-                      icon: const Icon(Icons.undo_rounded),
-                      label: const Text('Refund'),
                     ),
+                    _statusChip(currentOrder.orderStatus),
                   ],
+                ),
+                const Divider(height: 20),
+                ...currentOrder.items.map((item) => Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '${item.quantity}x ${item.itemNameSnapshot}',
+                              style: const TextStyle(fontWeight: FontWeight.w600),
+                            ),
+                          ),
+                          Text(
+                            Formatters.currency(item.lineTotal, symbol: sym),
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ],
+                      ),
+                    )),
+                const Divider(height: 20),
+                _kvRow('Subtotal', Formatters.currency(currentOrder.subtotal, symbol: sym)),
+                if (currentOrder.discountTotal > 0)
+                  _kvRow('Discount',
+                      '-${Formatters.currency(currentOrder.discountTotal, symbol: sym)}'),
+                if (currentOrder.taxTotal > 0)
+                  _kvRow('Tax', Formatters.currency(currentOrder.taxTotal, symbol: sym)),
+                if (currentOrder.tipAmount > 0)
+                  _kvRow('Tip', Formatters.currency(currentOrder.tipAmount, symbol: sym)),
+                _kvRow(
+                  'Grand Total',
+                  Formatters.currency(currentOrder.grandTotal, symbol: sym),
+                  bold: true,
+                ),
+                const SizedBox(height: 8),
+                _kvRow('Payment Method', currentOrder.paymentMethod.label),
+                if (currentOrder.payment != null) ...[
+                  for (final alloc in currentOrder.payment!.allocations)
+                    _kvRow(
+                      '  • ${alloc.tenderType.toUpperCase()}',
+                      Formatters.currency(alloc.amount, symbol: sym),
+                    ),
+                  if (currentOrder.payment!.changeDue > 0)
+                    _kvRow(
+                      'Change Due',
+                      Formatters.currency(currentOrder.payment!.changeDue, symbol: sym),
+                    ),
+                  if (currentOrder.payment!.providerRef != null)
+                    _kvRow('Provider Ref', currentOrder.payment!.providerRef!),
                 ],
-              ),
-            ],
+                if (biz.kotEnabled)
+                  _kvRow(
+                    'KOT Status',
+                    currentOrder.kotPrinted ? 'PRINTED' : 'NOT PRINTED',
+                  ),
+                _kvRow('Sync Status', currentOrder.syncStatus.toUpperCase()),
+                const SizedBox(height: 16),
+                if (biz.kotEnabled && !currentOrder.kotPrinted) ...[
+                  OutlinedButton.icon(
+                    onPressed: markingKot
+                        ? null
+                        : () async {
+                            setSheetState(() => markingKot = true);
+                            try {
+                              final updated = await ref
+                                  .read(authProvider.notifier)
+                                  .runWithFreshToken(
+                                    (token) => ref
+                                        .read(posOrderApiServiceProvider)
+                                        .markKotPrinted(
+                                          accessToken: token,
+                                          businessId: biz.id!,
+                                          orderId: currentOrder.id!,
+                                        ),
+                                  );
+                              await ref
+                                  .read(posRepositoryProvider)
+                                  .markKotPrinted(biz.id!, currentOrder.id!);
+                              setSheetState(() {
+                                currentOrder = (updated ?? currentOrder)
+                                    .copyWith(kotPrinted: true);
+                                markingKot = false;
+                              });
+                              await _loadOrders();
+                              if (mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('Order marked as KOT printed.'),
+                                  ),
+                                );
+                              }
+                            } on PosApiException catch (e) {
+                              setSheetState(() => markingKot = false);
+                              if (mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  SnackBar(
+                                    content: Text(e.message),
+                                    backgroundColor: AppTheme.dangerRed,
+                                  ),
+                                );
+                              }
+                            }
+                          },
+                    icon: markingKot
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.kitchen_rounded),
+                    label: const Text('Mark KOT Printed'),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+                Row(
+                  children: [
+                    Expanded(
+                      child: ElevatedButton.icon(
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (_) => ReceiptScreen(
+                                order: currentOrder,
+                                isReprint: true,
+                              ),
+                            ),
+                          );
+                        },
+                        icon: const Icon(Icons.print_rounded),
+                        label: const Text('View / Reprint'),
+                      ),
+                    ),
+                    if ((user?.role.canRefund ?? false) &&
+                        currentOrder.orderStatus == 'completed') ...[
+                      const SizedBox(width: 10),
+                      OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: AppTheme.dangerRed,
+                          side: const BorderSide(color: AppTheme.dangerRed),
+                        ),
+                        onPressed: () async {
+                          await ref.read(posRepositoryProvider).refundOrder(
+                                biz.id!,
+                                currentOrder.id!,
+                                user?.id,
+                              );
+                          triggerDataRefresh(ref);
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          await _loadOrders();
+                        },
+                        icon: const Icon(Icons.undo_rounded),
+                        label: const Text('Refund'),
+                      ),
+                    ],
+                  ],
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -255,7 +398,16 @@ class _SalesHistoryScreenState extends ConsumerState<SalesHistoryScreen> {
     final sym = biz.currencySymbol;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Sales History')),
+      appBar: AppBar(
+        title: const Text('Sales History'),
+        actions: [
+          IconButton(
+            tooltip: 'Refresh orders',
+            icon: const Icon(Icons.refresh_rounded),
+            onPressed: _loading ? null : _loadOrders,
+          ),
+        ],
+      ),
       body: Column(
         children: [
           Container(
@@ -325,6 +477,8 @@ class _SalesHistoryScreenState extends ConsumerState<SalesHistoryScreen> {
                       const SizedBox(width: 10),
                       _statusFilterChip('All Status', 'all'),
                       _statusFilterChip('Completed', 'completed'),
+                      _statusFilterChip('Held', 'held'),
+                      _statusFilterChip('Cancelled', 'cancelled'),
                       _statusFilterChip('Refunded', 'refunded'),
                     ],
                   ),
@@ -336,7 +490,29 @@ class _SalesHistoryScreenState extends ConsumerState<SalesHistoryScreen> {
           Expanded(
             child: _loading
                 ? const Center(child: CircularProgressIndicator())
-                : _orders.isEmpty
+                : _loadError != null
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                _loadError!,
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(color: AppTheme.dangerRed),
+                              ),
+                              const SizedBox(height: 12),
+                              ElevatedButton.icon(
+                                onPressed: _loadOrders,
+                                icon: const Icon(Icons.refresh_rounded),
+                                label: const Text('Retry'),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    : _orders.isEmpty
                     ? const Center(
                         child: Text(
                           'No transactions found for the selected filters.',

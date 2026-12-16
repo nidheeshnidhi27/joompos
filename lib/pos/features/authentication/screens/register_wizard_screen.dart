@@ -68,13 +68,6 @@ class _RegisterWizardScreenState extends ConsumerState<RegisterWizardScreen> {
       setState(() => _error = 'Please enter a valid mobile number.');
       return false;
     }
-    final exists =
-        await ref.read(posRepositoryProvider).isMobileRegistered(mobile);
-    if (!mounted) return false;
-    if (exists) {
-      setState(() => _error = 'This mobile number is already registered.');
-      return false;
-    }
     if (_ownerNameCtrl.text.trim().isEmpty) {
       setState(() => _error = 'Please enter the owner name.');
       return false;
@@ -181,6 +174,7 @@ class _RegisterWizardScreenState extends ConsumerState<RegisterWizardScreen> {
             defaultPrinterType: _printerType,
             defaultPrinterName: printerName,
             defaultPrinterAddress: printerAddress,
+            seedSampleMenu: _seedSampleMenu,
           );
 
       if (_seedSampleMenu) {

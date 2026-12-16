@@ -503,6 +503,10 @@ class PrinterService {
       buf.writeln(
           _row('Tax', Formatters.currency(order.taxTotal, symbol: sym), lineWidth));
     }
+    if (order.tipAmount > 0) {
+      buf.writeln(
+          _row('Tip', Formatters.currency(order.tipAmount, symbol: sym), lineWidth));
+    }
     buf.writeln(dblSep);
     buf.writeln(
         _row('TOTAL', Formatters.currency(order.grandTotal, symbol: sym), lineWidth));

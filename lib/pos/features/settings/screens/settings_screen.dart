@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/providers/app_providers.dart';
+import '../../../core/services/pos_auth_api_service.dart';
 import '../../../core/services/printer_service.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/formatters.dart';
@@ -21,15 +22,24 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
   // Business form controllers
   final _bizNameCtrl = TextEditingController();
   final _addressCtrl = TextEditingController();
+  final _countryCtrl = TextEditingController();
+  final _timezoneCtrl = TextEditingController();
+  final _vatNumberCtrl = TextEditingController();
   final _taxCtrl = TextEditingController();
+  final _defaultDiscountValCtrl = TextEditingController();
+  final _headerCtrl = TextEditingController();
   final _footerCtrl = TextEditingController();
   BusinessType _bizType = BusinessType.retail;
   CurrencyOption _currency = CurrencyOption.defaults.first;
+  bool _tipsEnabled = false;
+  String? _defaultDiscountType; // null | 'percent' | 'fixed'
   bool _kotEnabled = false;
   bool _kotBeforePayment = false;
   bool _cashEnabled = true;
   bool _cardEnabled = true;
   bool _splitEnabled = true;
+  bool _loadingBusiness = false;
+  bool _savingBusiness = false;
 
   List<AppUser> _staff = [];
   List<PrinterConfig> _printers = [];
@@ -46,6 +56,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
       initialIndex: widget.initialTab.clamp(0, 3),
     );
     _initBusinessForm();
+    _refreshBusinessFromServer();
     _loadAuxData();
   }
 
@@ -54,18 +65,67 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
     if (biz == null) return;
     _bizNameCtrl.text = biz.name;
     _addressCtrl.text = biz.address;
+    _countryCtrl.text = biz.country;
+    _timezoneCtrl.text = biz.timezone;
+    _vatNumberCtrl.text = biz.vatNumber;
     _taxCtrl.text = biz.defaultTaxRate.toString();
+    _tipsEnabled = biz.tipsEnabled;
+    _defaultDiscountType = (biz.defaultDiscountType == 'percent' ||
+            biz.defaultDiscountType == 'fixed')
+        ? biz.defaultDiscountType
+        : null;
+    _defaultDiscountValCtrl.text = biz.defaultDiscountValue > 0
+        ? biz.defaultDiscountValue.toString()
+        : '';
+    _headerCtrl.text = biz.receiptHeader;
     _footerCtrl.text = biz.receiptFooter;
     _bizType = biz.businessType;
     _currency = CurrencyOption.defaults.firstWhere(
       (c) => c.code == biz.currencyCode,
-      orElse: () => CurrencyOption.defaults.first,
+      orElse: () => CurrencyOption(
+        biz.currencyCode,
+        biz.currencySymbol,
+        biz.currencyCode,
+      ),
     );
     _kotEnabled = biz.kotEnabled;
     _kotBeforePayment = biz.kotBeforePayment;
     _cashEnabled = biz.cashEnabled;
     _cardEnabled = biz.cardEnabled;
-    _splitEnabled = biz.splitEnabled;
+    _splitEnabled = biz.splitEnabled && biz.cashEnabled && biz.cardEnabled;
+  }
+
+  Future<void> _refreshBusinessFromServer({bool showMessage = false}) async {
+    if (mounted) setState(() => _loadingBusiness = true);
+    try {
+      await ref.read(authProvider.notifier).fetchBusinessProfile();
+      if (!mounted) return;
+      setState(() {
+        _initBusinessForm();
+        _loadingBusiness = false;
+      });
+      if (showMessage) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Business profile refreshed from server.'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      }
+    } on PosApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _loadingBusiness = false);
+      if (showMessage) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(e.message),
+            backgroundColor: AppTheme.dangerRed,
+          ),
+        );
+      }
+    } catch (_) {
+      if (mounted) setState(() => _loadingBusiness = false);
+    }
   }
 
   Future<void> _loadAuxData() async {
@@ -91,53 +151,248 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
     _tabController.dispose();
     _bizNameCtrl.dispose();
     _addressCtrl.dispose();
+    _countryCtrl.dispose();
+    _timezoneCtrl.dispose();
+    _vatNumberCtrl.dispose();
     _taxCtrl.dispose();
+    _defaultDiscountValCtrl.dispose();
+    _headerCtrl.dispose();
     _footerCtrl.dispose();
     super.dispose();
   }
 
   Future<void> _selectCurrency(CurrencyOption option) async {
     final biz = ref.read(authProvider).currentBusiness;
-    if (biz == null) return;
-    setState(() => _currency = option);
+    if (biz == null || _savingBusiness) return;
+    final previous = _currency;
+    setState(() {
+      _currency = option;
+      _savingBusiness = true;
+    });
     final updated = biz.copyWith(
       currencyCode: option.code,
       currencySymbol: option.symbol,
     );
-    await ref.read(authProvider.notifier).updateBusiness(updated);
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          'Currency updated to ${option.name} (${option.code}) across app & receipts.',
+    try {
+      await ref.read(authProvider.notifier).updateBusiness(
+        updated,
+        partialFields: {
+          'currency_code': option.code,
+          'currency_symbol': option.symbol,
+        },
+      );
+      if (!mounted) return;
+      setState(() {
+        _initBusinessForm();
+        _savingBusiness = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Currency updated to ${option.name} (${option.code}) across app & receipts.',
+          ),
+          duration: const Duration(seconds: 2),
         ),
-        duration: const Duration(seconds: 2),
-      ),
-    );
+      );
+    } on PosApiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _currency = previous;
+        _savingBusiness = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(e.message),
+          backgroundColor: AppTheme.dangerRed,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _currency = previous;
+        _savingBusiness = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Failed to update currency: $e'),
+          backgroundColor: AppTheme.dangerRed,
+        ),
+      );
+    }
+  }
+
+  void _toggleCash(bool enabled) {
+    if (!enabled && !_cardEnabled) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'At least one payment method (Cash or Card) must stay enabled.',
+          ),
+          backgroundColor: AppTheme.dangerRed,
+        ),
+      );
+      return;
+    }
+    setState(() {
+      _cashEnabled = enabled;
+      if (!enabled) _splitEnabled = false;
+    });
+  }
+
+  void _toggleCard(bool enabled) {
+    if (!enabled && !_cashEnabled) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'At least one payment method (Cash or Card) must stay enabled.',
+          ),
+          backgroundColor: AppTheme.dangerRed,
+        ),
+      );
+      return;
+    }
+    setState(() {
+      _cardEnabled = enabled;
+      if (!enabled) _splitEnabled = false;
+    });
+  }
+
+  void _toggleSplit(bool enabled) {
+    if (enabled && (!_cashEnabled || !_cardEnabled)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Split Payments require both Cash and Card to be enabled.',
+          ),
+          backgroundColor: AppTheme.dangerRed,
+        ),
+      );
+      return;
+    }
+    setState(() => _splitEnabled = enabled);
   }
 
   Future<void> _saveBusinessSettings() async {
     final biz = ref.read(authProvider).currentBusiness;
-    if (biz == null) return;
+    if (biz == null || _savingBusiness) return;
+
+    final name = _bizNameCtrl.text.trim();
+    if (name.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Business name is required.'),
+          backgroundColor: AppTheme.dangerRed,
+        ),
+      );
+      return;
+    }
+
+    final parsedTax = double.tryParse(_taxCtrl.text.trim());
+    if (parsedTax == null || parsedTax < 0 || parsedTax > 100) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Default tax must be a valid number between 0 and 100.'),
+          backgroundColor: AppTheme.dangerRed,
+        ),
+      );
+      return;
+    }
+
+    double parsedDefaultDiscount = 0.0;
+    if (_defaultDiscountType != null) {
+      final rawDisc = double.tryParse(_defaultDiscountValCtrl.text.trim());
+      if (rawDisc == null || rawDisc < 0) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Enter a valid non-negative default discount value.'),
+            backgroundColor: AppTheme.dangerRed,
+          ),
+        );
+        return;
+      }
+      if (_defaultDiscountType == 'percent' && rawDisc > 100) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Percentage default discount cannot exceed 100%.'),
+            backgroundColor: AppTheme.dangerRed,
+          ),
+        );
+        return;
+      }
+      parsedDefaultDiscount = rawDisc;
+    }
+
+    if (!_cashEnabled && !_cardEnabled) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'At least one of Cash or Card payments must remain enabled.',
+          ),
+          backgroundColor: AppTheme.dangerRed,
+        ),
+      );
+      return;
+    }
+
+    final effectiveSplit = _splitEnabled && _cashEnabled && _cardEnabled;
     final updated = biz.copyWith(
-      name: _bizNameCtrl.text.trim(),
+      name: name,
       businessType: _bizType,
       address: _addressCtrl.text.trim(),
+      country: _countryCtrl.text.trim().isNotEmpty
+          ? _countryCtrl.text.trim()
+          : 'United Kingdom',
       currencyCode: _currency.code,
       currencySymbol: _currency.symbol,
-      defaultTaxRate: double.tryParse(_taxCtrl.text.trim()) ?? 0.0,
+      timezone: _timezoneCtrl.text.trim().isNotEmpty
+          ? _timezoneCtrl.text.trim()
+          : 'Europe/London',
+      vatNumber: _vatNumberCtrl.text.trim(),
+      defaultTaxRate: parsedTax,
+      tipsEnabled: _tipsEnabled,
+      defaultDiscountType: _defaultDiscountType,
+      clearDefaultDiscountType: _defaultDiscountType == null,
+      defaultDiscountValue:
+          _defaultDiscountType != null ? parsedDefaultDiscount : 0.0,
       kotEnabled: _kotEnabled,
-      kotBeforePayment: _kotBeforePayment,
+      kotBeforePayment: _kotEnabled ? _kotBeforePayment : false,
       cashEnabled: _cashEnabled,
       cardEnabled: _cardEnabled,
-      splitEnabled: _splitEnabled,
+      splitEnabled: effectiveSplit,
+      receiptHeader: _headerCtrl.text.trim(),
       receiptFooter: _footerCtrl.text.trim(),
     );
-    await ref.read(authProvider.notifier).updateBusiness(updated);
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Business settings saved.')),
-    );
+
+    setState(() => _savingBusiness = true);
+    try {
+      await ref.read(authProvider.notifier).updateBusiness(updated);
+      if (!mounted) return;
+      setState(() {
+        _initBusinessForm();
+        _savingBusiness = false;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Business settings saved to server.')),
+      );
+    } on PosApiException catch (e) {
+      if (!mounted) return;
+      setState(() => _savingBusiness = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(e.message),
+          backgroundColor: AppTheme.dangerRed,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _savingBusiness = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Failed to save business settings: $e'),
+          backgroundColor: AppTheme.dangerRed,
+        ),
+      );
+    }
   }
 
   Future<void> _addStaffDialog() async {
@@ -228,6 +483,27 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
     return Scaffold(
       appBar: AppBar(
         title: const Text('Settings'),
+        actions: [
+          IconButton(
+            tooltip: 'Refresh from server',
+            icon: _loadingBusiness
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  )
+                : const Icon(Icons.refresh_rounded),
+            onPressed: _loadingBusiness
+                ? null
+                : () async {
+                    await _refreshBusinessFromServer(showMessage: true);
+                    await _loadAuxData();
+                  },
+          ),
+        ],
         bottom: TabBar(
           controller: _tabController,
           indicatorColor: AppTheme.accentTeal,
@@ -257,10 +533,15 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
+                        if (_loadingBusiness)
+                          const Padding(
+                            padding: EdgeInsets.only(bottom: 12),
+                            child: LinearProgressIndicator(minHeight: 3),
+                          ),
                         TextField(
                           controller: _bizNameCtrl,
-                          enabled: canManageBiz,
-                          decoration: const InputDecoration(labelText: 'Business Name'),
+                          enabled: canManageBiz && !_savingBusiness,
+                          decoration: const InputDecoration(labelText: 'Business Name *'),
                         ),
                         const SizedBox(height: 12),
                         DropdownButtonFormField<BusinessType>(
@@ -269,7 +550,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
                           items: BusinessType.values
                               .map((t) => DropdownMenuItem(value: t, child: Text(t.label)))
                               .toList(),
-                          onChanged: canManageBiz
+                          onChanged: (canManageBiz && !_savingBusiness)
                               ? (v) {
                                   if (v != null) {
                                     setState(() => _bizType = v);
@@ -280,8 +561,26 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
                         const SizedBox(height: 12),
                         TextField(
                           controller: _addressCtrl,
-                          enabled: canManageBiz,
+                          enabled: canManageBiz && !_savingBusiness,
                           decoration: const InputDecoration(labelText: 'Address'),
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _countryCtrl,
+                          enabled: canManageBiz && !_savingBusiness,
+                          decoration: const InputDecoration(
+                            labelText: 'Country',
+                            hintText: 'e.g. United Kingdom',
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _timezoneCtrl,
+                          enabled: canManageBiz && !_savingBusiness,
+                          decoration: const InputDecoration(
+                            labelText: 'Timezone',
+                            hintText: 'e.g. Europe/London',
+                          ),
                         ),
                         const SizedBox(height: 14),
                         const Text(
@@ -309,7 +608,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
                                     : AppTheme.textPrimary,
                                 fontWeight: FontWeight.w700,
                               ),
-                              onSelected: canManageBiz
+                              onSelected: (canManageBiz && !_savingBusiness)
                                   ? (_) => _selectCurrency(c)
                                   : null,
                             );
@@ -318,7 +617,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
                         const SizedBox(height: 14),
                         TextField(
                           controller: _taxCtrl,
-                          enabled: canManageBiz,
+                          enabled: canManageBiz && !_savingBusiness,
                           keyboardType: const TextInputType.numberWithOptions(
                             decimal: true,
                           ),
@@ -328,10 +627,91 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
                         ),
                         const SizedBox(height: 12),
                         TextField(
-                          controller: _footerCtrl,
-                          enabled: canManageBiz,
-                          decoration: const InputDecoration(labelText: 'Receipt Footer'),
+                          controller: _vatNumberCtrl,
+                          enabled: canManageBiz && !_savingBusiness,
+                          decoration: const InputDecoration(
+                            labelText: 'VAT Number',
+                            hintText: 'e.g. GB123456789',
+                          ),
                         ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _headerCtrl,
+                          enabled: canManageBiz && !_savingBusiness,
+                          decoration: const InputDecoration(
+                            labelText: 'Receipt Header',
+                            hintText: 'e.g. Welcome!',
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        TextField(
+                          controller: _footerCtrl,
+                          enabled: canManageBiz && !_savingBusiness,
+                          decoration: const InputDecoration(
+                            labelText: 'Receipt Footer',
+                            hintText: 'e.g. Thank you for your business!',
+                          ),
+                        ),
+                        const Divider(height: 24),
+                        SwitchListTile(
+                          contentPadding: EdgeInsets.zero,
+                          title: const Text('Enable Tips on Checkout'),
+                          subtitle: const Text(
+                            'Allow cashiers to add customer tips on orders',
+                          ),
+                          value: _tipsEnabled,
+                          onChanged: (canManageBiz && !_savingBusiness)
+                              ? (v) => setState(() => _tipsEnabled = v)
+                              : null,
+                        ),
+                        const SizedBox(height: 8),
+                        DropdownButtonFormField<String?>(
+                          key: ValueKey(_defaultDiscountType),
+                          initialValue: _defaultDiscountType,
+                          decoration: const InputDecoration(
+                            labelText: 'Default Order Discount',
+                          ),
+                          items: const [
+                            DropdownMenuItem<String?>(
+                              value: null,
+                              child: Text('None'),
+                            ),
+                            DropdownMenuItem<String?>(
+                              value: 'percent',
+                              child: Text('Percentage (%)'),
+                            ),
+                            DropdownMenuItem<String?>(
+                              value: 'fixed',
+                              child: Text('Fixed Amount'),
+                            ),
+                          ],
+                          onChanged: (canManageBiz && !_savingBusiness)
+                              ? (v) => setState(() {
+                                    _defaultDiscountType = v;
+                                    if (v == null) {
+                                      _defaultDiscountValCtrl.clear();
+                                    }
+                                  })
+                              : null,
+                        ),
+                        if (_defaultDiscountType != null) ...[
+                          const SizedBox(height: 12),
+                          TextField(
+                            controller: _defaultDiscountValCtrl,
+                            enabled: canManageBiz && !_savingBusiness,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                            ),
+                            decoration: InputDecoration(
+                              labelText: _defaultDiscountType == 'percent'
+                                  ? 'Default Discount Value (%)'
+                                  : 'Default Discount Value (${_currency.symbol})',
+                              hintText: _defaultDiscountType == 'percent'
+                                  ? 'e.g. 5.0'
+                                  : 'e.g. 2.00',
+                            ),
+                          ),
+                        ],
                         const Divider(height: 24),
                         SwitchListTile(
                           contentPadding: EdgeInsets.zero,
@@ -340,8 +720,11 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
                             'Shows table numbers and Kitchen Order Tickets',
                           ),
                           value: _kotEnabled,
-                          onChanged: canManageBiz
-                              ? (v) => setState(() => _kotEnabled = v)
+                          onChanged: (canManageBiz && !_savingBusiness)
+                              ? (v) => setState(() {
+                                    _kotEnabled = v;
+                                    if (!v) _kotBeforePayment = false;
+                                  })
                               : null,
                         ),
                         if (_kotEnabled)
@@ -349,7 +732,7 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
                             contentPadding: EdgeInsets.zero,
                             title: const Text('Allow KOT Before Payment'),
                             value: _kotBeforePayment,
-                            onChanged: canManageBiz
+                            onChanged: (canManageBiz && !_savingBusiness)
                                 ? (v) => setState(() => _kotBeforePayment = v)
                                 : null,
                           ),
@@ -357,31 +740,48 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
                           contentPadding: EdgeInsets.zero,
                           title: const Text('Cash Payments'),
                           value: _cashEnabled,
-                          onChanged: canManageBiz
-                              ? (v) => setState(() => _cashEnabled = v)
+                          onChanged: (canManageBiz && !_savingBusiness)
+                              ? _toggleCash
                               : null,
                         ),
                         SwitchListTile(
                           contentPadding: EdgeInsets.zero,
                           title: const Text('Card Payments (JOOPAY)'),
                           value: _cardEnabled,
-                          onChanged: canManageBiz
-                              ? (v) => setState(() => _cardEnabled = v)
+                          onChanged: (canManageBiz && !_savingBusiness)
+                              ? _toggleCard
                               : null,
                         ),
                         SwitchListTile(
                           contentPadding: EdgeInsets.zero,
                           title: const Text('Split Payments'),
+                          subtitle: const Text(
+                            'Requires both Cash and Card to be enabled',
+                          ),
                           value: _splitEnabled,
-                          onChanged: canManageBiz
-                              ? (v) => setState(() => _splitEnabled = v)
+                          onChanged: (canManageBiz && !_savingBusiness)
+                              ? _toggleSplit
                               : null,
                         ),
                         const SizedBox(height: 14),
                         if (canManageBiz)
-                          ElevatedButton(
-                            onPressed: _saveBusinessSettings,
-                            child: const Text('Save Business Settings'),
+                          ElevatedButton.icon(
+                            onPressed: _savingBusiness ? null : _saveBusinessSettings,
+                            icon: _savingBusiness
+                                ? const SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : const Icon(Icons.save_rounded),
+                            label: Text(
+                              _savingBusiness
+                                  ? 'Saving...'
+                                  : 'Save Business Settings',
+                            ),
                           ),
                       ],
                     ),
@@ -427,21 +827,24 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen>
                       children: [
                         if (canManageStaff)
                           IconButton(
-                            tooltip: 'Reset 4-Digit PIN',
+                            tooltip: s.role == UserRole.owner
+                                ? 'Change Owner PIN'
+                                : 'Reset 4-Digit PIN',
                             icon: const Icon(Icons.pin_outlined),
                             onPressed: () async {
-                              final updated = await showDialog<bool>(
+                              final message = await showDialog<String>(
                                 context: context,
                                 builder: (_) => _ResetPinDialog(
                                   businessId: biz.id!,
                                   staff: s,
+                                  isOwnerApiChange: s.role == UserRole.owner,
                                 ),
                               );
-                              if (updated == true && context.mounted) {
+                              if (message != null &&
+                                  message.isNotEmpty &&
+                                  context.mounted) {
                                 ScaffoldMessenger.of(context).showSnackBar(
-                                  SnackBar(
-                                    content: Text('Updated 4-digit PIN for ${s.name}.'),
-                                  ),
+                                  SnackBar(content: Text(message)),
                                 );
                               }
                             },
@@ -1285,10 +1688,12 @@ class _AddPrinterDialogState extends ConsumerState<_AddPrinterDialog> {
 class _ResetPinDialog extends ConsumerStatefulWidget {
   final int businessId;
   final AppUser staff;
+  final bool isOwnerApiChange;
 
   const _ResetPinDialog({
     required this.businessId,
     required this.staff,
+    this.isOwnerApiChange = false,
   });
 
   @override
@@ -1296,57 +1701,228 @@ class _ResetPinDialog extends ConsumerStatefulWidget {
 }
 
 class _ResetPinDialogState extends ConsumerState<_ResetPinDialog> {
-  final _pinCtrl = TextEditingController();
+  final _currentPinCtrl = TextEditingController();
+  final _passwordCtrl = TextEditingController();
+  final _newPinCtrl = TextEditingController();
+  bool _usePassword = false;
+  bool _obscurePassword = true;
+  bool _submitting = false;
   String? _error;
 
   @override
   void dispose() {
-    _pinCtrl.dispose();
+    _currentPinCtrl.dispose();
+    _passwordCtrl.dispose();
+    _newPinCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    final newPin = _newPinCtrl.text.trim();
+    if (newPin.length != 4 || int.tryParse(newPin) == null) {
+      setState(() => _error = 'New PIN must be exactly 4 numeric digits.');
+      return;
+    }
+
+    if (widget.isOwnerApiChange) {
+      String? currentPin;
+      String? password;
+      if (_usePassword) {
+        password = _passwordCtrl.text;
+        if (password.isEmpty) {
+          setState(() => _error = 'Enter your account password to verify.');
+          return;
+        }
+      } else {
+        currentPin = _currentPinCtrl.text.trim();
+        if (currentPin.length != 4 || int.tryParse(currentPin) == null) {
+          setState(() => _error = 'Enter your current 4-digit PIN.');
+          return;
+        }
+      }
+
+      setState(() {
+        _submitting = true;
+        _error = null;
+      });
+      try {
+        final msg = await ref.read(authProvider.notifier).changeOwnerPin(
+              newPin: newPin,
+              currentPin: currentPin,
+              password: password,
+            );
+        if (mounted) Navigator.pop(context, msg);
+      } on PosApiException catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _submitting = false;
+          _error = e.message;
+        });
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _submitting = false;
+          _error = e.toString().replaceFirst('Bad state: ', '');
+        });
+      }
+      return;
+    }
+
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    try {
+      await ref.read(posRepositoryProvider).updateStaffPin(
+            businessId: widget.businessId,
+            userId: widget.staff.id!,
+            newPin: newPin,
+          );
+      if (mounted) {
+        Navigator.pop(context, 'Updated 4-digit PIN for ${widget.staff.name}.');
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _error = e.toString().replaceFirst('Bad state: ', '');
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: Text('Reset PIN — ${widget.staff.name}'),
-      content: TextField(
-        controller: _pinCtrl,
-        autofocus: true,
-        keyboardType: TextInputType.number,
-        maxLength: 4,
-        obscureText: true,
-        decoration: InputDecoration(
-          labelText: 'New 4-Digit PIN *',
-          errorText: _error,
-          counterText: '',
+      title: Text(
+        widget.isOwnerApiChange
+            ? 'Change Owner PIN'
+            : 'Reset PIN — ${widget.staff.name}',
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (_error != null)
+              Container(
+                padding: const EdgeInsets.all(10),
+                margin: const EdgeInsets.only(bottom: 12),
+                decoration: BoxDecoration(
+                  color: AppTheme.dangerRed.withValues(alpha: 0.08),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  _error!,
+                  style: const TextStyle(
+                    color: AppTheme.dangerRed,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            if (widget.isOwnerApiChange) ...[
+              const Text(
+                'Verify Identity With',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: AppTheme.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                children: [
+                  ChoiceChip(
+                    label: const Text('Current PIN'),
+                    selected: !_usePassword,
+                    onSelected: _submitting
+                        ? null
+                        : (_) => setState(() {
+                              _usePassword = false;
+                              _error = null;
+                            }),
+                  ),
+                  ChoiceChip(
+                    label: const Text('Password'),
+                    selected: _usePassword,
+                    onSelected: _submitting
+                        ? null
+                        : (_) => setState(() {
+                              _usePassword = true;
+                              _error = null;
+                            }),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              if (!_usePassword)
+                TextField(
+                  controller: _currentPinCtrl,
+                  enabled: !_submitting,
+                  autofocus: true,
+                  keyboardType: TextInputType.number,
+                  maxLength: 4,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Current 4-Digit PIN *',
+                    counterText: '',
+                  ),
+                )
+              else
+                TextField(
+                  controller: _passwordCtrl,
+                  enabled: !_submitting,
+                  autofocus: true,
+                  obscureText: _obscurePassword,
+                  decoration: InputDecoration(
+                    labelText: 'Account Password *',
+                    suffixIcon: IconButton(
+                      icon: Icon(
+                        _obscurePassword
+                            ? Icons.visibility_outlined
+                            : Icons.visibility_off_outlined,
+                      ),
+                      onPressed: () =>
+                          setState(() => _obscurePassword = !_obscurePassword),
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 12),
+            ],
+            TextField(
+              controller: _newPinCtrl,
+              enabled: !_submitting,
+              autofocus: !widget.isOwnerApiChange,
+              keyboardType: TextInputType.number,
+              maxLength: 4,
+              obscureText: true,
+              decoration: const InputDecoration(
+                labelText: 'New 4-Digit PIN *',
+                counterText: '',
+              ),
+            ),
+          ],
         ),
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(context, false),
+          onPressed: _submitting ? null : () => Navigator.pop(context),
           child: const Text('Cancel'),
         ),
         ElevatedButton(
-          onPressed: () async {
-            final pin = _pinCtrl.text.trim();
-            if (pin.length != 4 || int.tryParse(pin) == null) {
-              setState(() => _error = 'Enter exactly 4 numeric digits.');
-              return;
-            }
-            try {
-              await ref.read(posRepositoryProvider).updateStaffPin(
-                    businessId: widget.businessId,
-                    userId: widget.staff.id!,
-                    newPin: pin,
-                  );
-              if (context.mounted) Navigator.pop(context, true);
-            } catch (e) {
-              setState(
-                () => _error = e.toString().replaceFirst('Bad state: ', ''),
-              );
-            }
-          },
-          child: const Text('Save PIN'),
+          onPressed: _submitting ? null : _submit,
+          child: _submitting
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: Colors.white,
+                  ),
+                )
+              : const Text('Save PIN'),
         ),
       ],
     );

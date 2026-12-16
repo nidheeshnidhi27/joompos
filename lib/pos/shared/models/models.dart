@@ -98,7 +98,12 @@ class Business {
   final String country;
   final String currencyCode;
   final String currencySymbol;
+  final String timezone;
+  final String vatNumber;
   final double defaultTaxRate;
+  final bool tipsEnabled;
+  final String? defaultDiscountType; // 'fixed' | 'percent' | null
+  final double defaultDiscountValue;
   final bool kotEnabled;
   final bool kotBeforePayment;
   final bool cashEnabled;
@@ -116,7 +121,12 @@ class Business {
     this.country = 'United Kingdom',
     this.currencyCode = 'GBP',
     this.currencySymbol = '£',
+    this.timezone = 'Europe/London',
+    this.vatNumber = '',
     this.defaultTaxRate = 0.0,
+    this.tipsEnabled = false,
+    this.defaultDiscountType,
+    this.defaultDiscountValue = 0.0,
     this.kotEnabled = false,
     this.kotBeforePayment = false,
     this.cashEnabled = true,
@@ -135,7 +145,13 @@ class Business {
     String? country,
     String? currencyCode,
     String? currencySymbol,
+    String? timezone,
+    String? vatNumber,
     double? defaultTaxRate,
+    bool? tipsEnabled,
+    String? defaultDiscountType,
+    bool clearDefaultDiscountType = false,
+    double? defaultDiscountValue,
     bool? kotEnabled,
     bool? kotBeforePayment,
     bool? cashEnabled,
@@ -153,7 +169,14 @@ class Business {
       country: country ?? this.country,
       currencyCode: currencyCode ?? this.currencyCode,
       currencySymbol: currencySymbol ?? this.currencySymbol,
+      timezone: timezone ?? this.timezone,
+      vatNumber: vatNumber ?? this.vatNumber,
       defaultTaxRate: defaultTaxRate ?? this.defaultTaxRate,
+      tipsEnabled: tipsEnabled ?? this.tipsEnabled,
+      defaultDiscountType: clearDefaultDiscountType
+          ? null
+          : (defaultDiscountType ?? this.defaultDiscountType),
+      defaultDiscountValue: defaultDiscountValue ?? this.defaultDiscountValue,
       kotEnabled: kotEnabled ?? this.kotEnabled,
       kotBeforePayment: kotBeforePayment ?? this.kotBeforePayment,
       cashEnabled: cashEnabled ?? this.cashEnabled,
@@ -173,7 +196,12 @@ class Business {
         'country': country,
         'currency_code': currencyCode,
         'currency_symbol': currencySymbol,
+        'timezone': timezone,
+        'vat_number': vatNumber,
         'default_tax_rate': defaultTaxRate,
+        'tips_enabled': tipsEnabled ? 1 : 0,
+        'default_discount_type': defaultDiscountType,
+        'default_discount_value': defaultDiscountValue,
         'kot_enabled': kotEnabled ? 1 : 0,
         'kot_before_payment': kotBeforePayment ? 1 : 0,
         'cash_enabled': cashEnabled ? 1 : 0,
@@ -192,7 +220,13 @@ class Business {
         country: (map['country'] as String?) ?? 'United Kingdom',
         currencyCode: (map['currency_code'] as String?) ?? 'GBP',
         currencySymbol: (map['currency_symbol'] as String?) ?? '£',
+        timezone: (map['timezone'] as String?) ?? 'Europe/London',
+        vatNumber: (map['vat_number'] as String?) ?? '',
         defaultTaxRate: (map['default_tax_rate'] as num?)?.toDouble() ?? 0.0,
+        tipsEnabled: (map['tips_enabled'] as int? ?? 0) == 1,
+        defaultDiscountType: map['default_discount_type'] as String?,
+        defaultDiscountValue:
+            (map['default_discount_value'] as num?)?.toDouble() ?? 0.0,
         kotEnabled: (map['kot_enabled'] as int? ?? 0) == 1,
         kotBeforePayment: (map['kot_before_payment'] as int? ?? 0) == 1,
         cashEnabled: (map['cash_enabled'] as int? ?? 1) == 1,
@@ -366,6 +400,8 @@ class PosItem {
   final double sellingPrice;
   final double? costPrice;
   final double taxRate;
+  final bool sellingPriceIncludesTax;
+  final bool costPriceIncludesTax;
   final int? stockQuantity;
   final String? imagePath;
   final int colorValue;
@@ -381,6 +417,8 @@ class PosItem {
     required this.sellingPrice,
     this.costPrice,
     this.taxRate = 0.0,
+    this.sellingPriceIncludesTax = false,
+    this.costPriceIncludesTax = false,
     this.stockQuantity,
     this.imagePath,
     this.colorValue = 0xFF1A2B5F,
@@ -398,6 +436,8 @@ class PosItem {
     double? costPrice,
     bool clearCostPrice = false,
     double? taxRate,
+    bool? sellingPriceIncludesTax,
+    bool? costPriceIncludesTax,
     int? stockQuantity,
     bool clearStockQuantity = false,
     String? imagePath,
@@ -415,6 +455,9 @@ class PosItem {
       sellingPrice: sellingPrice ?? this.sellingPrice,
       costPrice: clearCostPrice ? null : (costPrice ?? this.costPrice),
       taxRate: taxRate ?? this.taxRate,
+      sellingPriceIncludesTax:
+          sellingPriceIncludesTax ?? this.sellingPriceIncludesTax,
+      costPriceIncludesTax: costPriceIncludesTax ?? this.costPriceIncludesTax,
       stockQuantity:
           clearStockQuantity ? null : (stockQuantity ?? this.stockQuantity),
       imagePath: clearImagePath ? null : (imagePath ?? this.imagePath),
@@ -433,6 +476,8 @@ class PosItem {
         'selling_price': sellingPrice,
         'cost_price': costPrice,
         'tax_rate': taxRate,
+        'selling_price_includes_tax': sellingPriceIncludesTax ? 1 : 0,
+        'cost_price_includes_tax': costPriceIncludesTax ? 1 : 0,
         'stock_quantity': stockQuantity,
         'image_path': imagePath,
         'color_value': colorValue,
@@ -449,6 +494,10 @@ class PosItem {
         sellingPrice: (map['selling_price'] as num).toDouble(),
         costPrice: (map['cost_price'] as num?)?.toDouble(),
         taxRate: (map['tax_rate'] as num?)?.toDouble() ?? 0.0,
+        sellingPriceIncludesTax:
+            (map['selling_price_includes_tax'] as int? ?? 0) == 1,
+        costPriceIncludesTax:
+            (map['cost_price_includes_tax'] as int? ?? 0) == 1,
         stockQuantity: map['stock_quantity'] as int?,
         imagePath: map['image_path'] as String?,
         colorValue: (map['color_value'] as int?) ?? 0xFF1A2B5F,
@@ -686,6 +735,7 @@ class OrderRecord {
   final double subtotal;
   final double discountTotal;
   final double taxTotal;
+  final double tipAmount;
   final double grandTotal;
   final PaymentMethodType paymentMethod;
   final String paymentStatus; // 'paid', 'pending', 'failed', 'refunded'
@@ -709,6 +759,7 @@ class OrderRecord {
     required this.subtotal,
     required this.discountTotal,
     required this.taxTotal,
+    this.tipAmount = 0.0,
     required this.grandTotal,
     required this.paymentMethod,
     required this.paymentStatus,
@@ -720,6 +771,56 @@ class OrderRecord {
     this.items = const [],
     this.payment,
   });
+
+  OrderRecord copyWith({
+    int? id,
+    String? clientUuid,
+    int? businessId,
+    String? orderNumber,
+    String? receiptNumber,
+    int? cashierId,
+    String? cashierName,
+    String? tableNumber,
+    double? subtotal,
+    double? discountTotal,
+    double? taxTotal,
+    double? tipAmount,
+    double? grandTotal,
+    PaymentMethodType? paymentMethod,
+    String? paymentStatus,
+    String? orderStatus,
+    bool? kotPrinted,
+    String? syncStatus,
+    String? notes,
+    DateTime? createdAt,
+    List<OrderItemRecord>? items,
+    PaymentRecord? payment,
+  }) {
+    return OrderRecord(
+      id: id ?? this.id,
+      clientUuid: clientUuid ?? this.clientUuid,
+      businessId: businessId ?? this.businessId,
+      orderNumber: orderNumber ?? this.orderNumber,
+      receiptNumber: receiptNumber ?? this.receiptNumber,
+      cashierId: cashierId ?? this.cashierId,
+      cashierName: cashierName ?? this.cashierName,
+      tableNumber: tableNumber ?? this.tableNumber,
+      subtotal: subtotal ?? this.subtotal,
+      discountTotal: discountTotal ?? this.discountTotal,
+      taxTotal: taxTotal ?? this.taxTotal,
+      tipAmount: tipAmount ?? this.tipAmount,
+      grandTotal: grandTotal ?? this.grandTotal,
+      paymentMethod: paymentMethod ?? this.paymentMethod,
+      paymentStatus: paymentStatus ?? this.paymentStatus,
+      orderStatus: orderStatus ?? this.orderStatus,
+      kotPrinted: kotPrinted ?? this.kotPrinted,
+      syncStatus: syncStatus ?? this.syncStatus,
+      notes: notes ?? this.notes,
+      createdAt: createdAt ?? this.createdAt,
+      items: items ?? this.items,
+      payment: payment ?? this.payment,
+    );
+  }
 
   Map<String, dynamic> toMap() => {
         if (id != null) 'id': id,
@@ -733,6 +834,7 @@ class OrderRecord {
         'subtotal': subtotal,
         'discount_total': discountTotal,
         'tax_total': taxTotal,
+        'tip_amount': tipAmount,
         'grand_total': grandTotal,
         'payment_method': paymentMethod.value,
         'payment_status': paymentStatus,
@@ -760,6 +862,7 @@ class OrderRecord {
         subtotal: (map['subtotal'] as num).toDouble(),
         discountTotal: (map['discount_total'] as num).toDouble(),
         taxTotal: (map['tax_total'] as num).toDouble(),
+        tipAmount: (map['tip_amount'] as num?)?.toDouble() ?? 0.0,
         grandTotal: (map['grand_total'] as num).toDouble(),
         paymentMethod:
             PaymentMethodType.fromString(map['payment_method'] as String),

@@ -5,7 +5,7 @@ import 'core/providers/app_providers.dart';
 import 'core/storage/database_helper.dart';
 import 'core/theme/app_theme.dart';
 import 'features/authentication/screens/login_screen.dart';
-import 'features/dashboard/screens/dashboard_screen.dart';
+import 'features/pos/screens/pos_screen.dart';
 import 'joopay_live_bridge.dart';
 
 /// Self-contained embedded Simple POS module launched from JOOPAY.
@@ -138,6 +138,6 @@ class _PosSessionHostState extends ConsumerState<_PosSessionHost> {
       );
     }
 
-    return auth.isAuthenticated ? const DashboardScreen() : const LoginScreen();
+    return auth.isAuthenticated ? const PosScreen() : const LoginScreen();
   }
 }

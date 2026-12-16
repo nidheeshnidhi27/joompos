@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../services/joopay_auth_service.dart';
+import '../services/pax_app_to_app_service.dart';
 import '../utils/app_tone.dart';
 import 'core/services/joopay_service.dart';
 
@@ -255,109 +256,120 @@ class JoopayRyftTerminalBridge {
         );
       }
 
+      // 2b. App-to-App handoff: if JOOMPOS is running on the same PAX terminal as
+      // STS Payments (com.stspayments.pax.v2), bring it to the foreground so the
+      // card tap/insert screen is visible immediately while we poll Ryft status.
+      final launchedLocalPaxApp = await PaxAppToAppService.launchPaymentApp();
+
       // 3. Poll payment session & terminal action status (up to ~60s)
-      for (var attempt = 1; attempt <= 30; attempt++) {
-        if (_cancelRequested) {
-          await _postCancelTerminal(cfg.terminalId, headers);
-          return const JoopayTransactionResult(
-            outcome: JoopayOutcome.cancelled,
-            message: 'Payment was cancelled on the terminal.',
-          );
-        }
-
-        try {
-          final pollRes = await http
-              .get(
-                Uri.parse('$_apiBaseUrl/payment-sessions/$paymentSessionId'),
-                headers: headers,
-              )
-              .timeout(const Duration(seconds: 8));
-
-          if (pollRes.statusCode >= 200 && pollRes.statusCode < 300) {
-            final dynamic session =
-                pollRes.body.isEmpty ? null : jsonDecode(pollRes.body);
-            final status = session is Map<String, dynamic>
-                ? session['status']?.toString()
-                : null;
-
-            if (_isSuccessfulStatus(status)) {
-              unawaited(AppTone.playSuccessTone());
-              return JoopayTransactionResult(
-                outcome: JoopayOutcome.approved,
-                providerRef: paymentSessionId,
-                serverVerified: true,
-                message: 'Approved & verified via JOOPAY ($paymentSessionId)',
-              );
-            }
-
-            if (_isFailureStatus(status)) {
-              final outcome = (status == 'Cancelled' || status == 'Voided')
-                  ? JoopayOutcome.cancelled
-                  : (status == 'Expired'
-                      ? JoopayOutcome.timeout
-                      : JoopayOutcome.declined);
-              final reason = _extractPaymentFailureReason(session) ??
-                  (status == 'Cancelled'
-                      ? 'Payment was cancelled on the terminal.'
-                      : status == 'Voided'
-                          ? 'Payment was voided before capture.'
-                          : 'Payment failed ($status).');
-              return JoopayTransactionResult(
-                outcome: outcome,
-                providerRef: paymentSessionId,
-                serverVerified: false,
-                message: reason,
-              );
-            }
-          }
-        } catch (pollErr) {
-          debugPrint('[JOOPAY-POS] Session poll error: $pollErr');
-        }
-
-        // Secondary check against terminal action state for faster decline/cancel detection
-        try {
-          final termRes = await http
-              .get(
-                Uri.parse(
-                  '$_apiBaseUrl/in-person/terminals/${Uri.encodeComponent(cfg.terminalId)}',
-                ),
-                headers: headers,
-              )
-              .timeout(const Duration(seconds: 4));
-          if (termRes.statusCode >= 200 && termRes.statusCode < 300) {
-            final dynamic termBody =
-                termRes.body.isEmpty ? null : jsonDecode(termRes.body);
-            final termFailure = _extractTerminalActionFailure(
-              termBody,
-              expectedPaymentSessionId: paymentSessionId,
+      try {
+        for (var attempt = 1; attempt <= 30; attempt++) {
+          if (_cancelRequested) {
+            await _postCancelTerminal(cfg.terminalId, headers);
+            return const JoopayTransactionResult(
+              outcome: JoopayOutcome.cancelled,
+              message: 'Payment was cancelled on the terminal.',
             );
-            if (termFailure != null) {
-              return JoopayTransactionResult(
-                outcome: termFailure.outcome,
-                providerRef: paymentSessionId,
-                serverVerified: false,
-                message: termFailure.message,
-              );
-            }
           }
-        } catch (_) {}
 
-        if (attempt < 30 && !_cancelRequested) {
-          await Future<void>.delayed(const Duration(seconds: 2));
+          try {
+            final pollRes = await http
+                .get(
+                  Uri.parse('$_apiBaseUrl/payment-sessions/$paymentSessionId'),
+                  headers: headers,
+                )
+                .timeout(const Duration(seconds: 8));
+
+            if (pollRes.statusCode >= 200 && pollRes.statusCode < 300) {
+              final dynamic session =
+                  pollRes.body.isEmpty ? null : jsonDecode(pollRes.body);
+              final status = session is Map<String, dynamic>
+                  ? session['status']?.toString()
+                  : null;
+
+              if (_isSuccessfulStatus(status)) {
+                unawaited(AppTone.playSuccessTone());
+                return JoopayTransactionResult(
+                  outcome: JoopayOutcome.approved,
+                  providerRef: paymentSessionId,
+                  serverVerified: true,
+                  message: 'Approved & verified via JOOPAY ($paymentSessionId)',
+                );
+              }
+
+              if (_isFailureStatus(status)) {
+                final outcome = (status == 'Cancelled' || status == 'Voided')
+                    ? JoopayOutcome.cancelled
+                    : (status == 'Expired'
+                        ? JoopayOutcome.timeout
+                        : JoopayOutcome.declined);
+                final reason = _extractPaymentFailureReason(session) ??
+                    (status == 'Cancelled'
+                        ? 'Payment was cancelled on the terminal.'
+                        : status == 'Voided'
+                            ? 'Payment was voided before capture.'
+                            : 'Payment failed ($status).');
+                return JoopayTransactionResult(
+                  outcome: outcome,
+                  providerRef: paymentSessionId,
+                  serverVerified: false,
+                  message: reason,
+                );
+              }
+            }
+          } catch (pollErr) {
+            debugPrint('[JOOPAY-POS] Session poll error: $pollErr');
+          }
+
+          // Secondary check against terminal action state for faster decline/cancel detection
+          try {
+            final termRes = await http
+                .get(
+                  Uri.parse(
+                    '$_apiBaseUrl/in-person/terminals/${Uri.encodeComponent(cfg.terminalId)}',
+                  ),
+                  headers: headers,
+                )
+                .timeout(const Duration(seconds: 4));
+            if (termRes.statusCode >= 200 && termRes.statusCode < 300) {
+              final dynamic termBody =
+                  termRes.body.isEmpty ? null : jsonDecode(termRes.body);
+              final termFailure = _extractTerminalActionFailure(
+                termBody,
+                expectedPaymentSessionId: paymentSessionId,
+              );
+              if (termFailure != null) {
+                return JoopayTransactionResult(
+                  outcome: termFailure.outcome,
+                  providerRef: paymentSessionId,
+                  serverVerified: false,
+                  message: termFailure.message,
+                );
+              }
+            }
+          } catch (_) {}
+
+          if (attempt < 30 && !_cancelRequested) {
+            await Future<void>.delayed(const Duration(seconds: 2));
+          }
+        }
+
+        // Timed out after ~60s — auto-void terminal action just like PayScreen
+        try {
+          await _postCancelTerminal(cfg.terminalId, headers);
+        } catch (_) {}
+        return JoopayTransactionResult(
+          outcome: JoopayOutcome.timeout,
+          providerRef: paymentSessionId,
+          serverVerified: false,
+          message:
+              'No response after 1 minute. The terminal action was automatically voided.',
+        );
+      } finally {
+        if (launchedLocalPaxApp) {
+          await PaxAppToAppService.bringAppToForeground();
         }
       }
-
-      // Timed out after ~60s — auto-void terminal action just like PayScreen
-      try {
-        await _postCancelTerminal(cfg.terminalId, headers);
-      } catch (_) {}
-      return JoopayTransactionResult(
-        outcome: JoopayOutcome.timeout,
-        providerRef: paymentSessionId,
-        serverVerified: false,
-        message:
-            'No response after 1 minute. The terminal action was automatically voided.',
-      );
     } on TimeoutException {
       try {
         await _postCancelTerminal(cfg.terminalId, headers);
